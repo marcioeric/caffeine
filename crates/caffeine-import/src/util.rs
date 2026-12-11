@@ -46,6 +46,8 @@ pub fn var(key: &str, value: &str, enabled: bool) -> Variable {
 
 pub fn request(parent: Option<Id>, order: String, name: &str) -> Request {
     Request {
+        protocol: Default::default(),
+        grpc: None,
         id: Id::new(),
         parent,
         order,

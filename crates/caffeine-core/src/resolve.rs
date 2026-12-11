@@ -290,6 +290,8 @@ mod tests {
 
     fn request() -> Request {
         Request {
+            protocol: Default::default(),
+            grpc: None,
             id: Ulid::nil(),
             parent: None,
             order: "a".into(),

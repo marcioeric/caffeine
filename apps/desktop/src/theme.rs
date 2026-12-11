@@ -34,6 +34,16 @@ pub fn brand() -> Hsla {
     rgb(0xc8915a)
 }
 
+/// Mensagens recebidas no log de conexões.
+pub fn received() -> Hsla {
+    rgb(0x6cb6ff)
+}
+
+/// Conexão aberta.
+pub fn connected() -> Hsla {
+    rgb(0x2f9e5b)
+}
+
 pub fn error() -> Hsla {
     hsla(0., 0.65, 0.5, 1.)
 }
@@ -59,6 +69,18 @@ pub fn apply_overrides(cx: &mut gpui_kit::App) {
     t.button_primary_hover = hover.into();
     t.button_primary_active = active.into();
     t.button_primary_foreground = on_brand.into();
+}
+
+/// Rótulo e cor do selo de uma request: o método no HTTP, "WS" ou "gRPC" nos outros.
+pub fn request_tag(
+    protocol: caffeine_core::Protocol,
+    method: caffeine_core::Method,
+) -> (&'static str, Hsla) {
+    match protocol {
+        caffeine_core::Protocol::Http => (method_short(method), method_color(method)),
+        caffeine_core::Protocol::WebSocket => ("WS", rgb(0x4dd0e1)),
+        caffeine_core::Protocol::Grpc => ("gRPC", rgb(0x8f9bff)),
+    }
 }
 
 /// Rótulo curto do método na árvore ("DEL", "OPT"), para caber na coluna.

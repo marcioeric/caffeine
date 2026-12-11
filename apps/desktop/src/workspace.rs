@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use caffeine_core::{
-    Auth, Body, Environment, Folder, Id, KeyValue, Method, Request, Variable, descendant_folders,
-    inherited_auth, scope_for,
+    Auth, Body, Environment, Folder, Id, KeyValue, Method, Protocol, Request, Variable,
+    descendant_folders, inherited_auth, scope_for,
 };
 use caffeine_store::{LocalState, NewEntry, Store, VaultKind, WorkspaceData};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -288,7 +288,7 @@ impl Workspace {
                 req.id = old.id;
                 req.parent = old.parent;
                 req.order = old.order;
-                if old.name != "Nova request" {
+                if !old.name.starts_with("Nova request") {
                     req.name = old.name;
                 }
                 this.replace_request(req, window, cx);
@@ -516,7 +516,37 @@ impl Workspace {
     }
 
     fn new_request(&mut self, parent: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
-        let req = blank_request(parent, "Nova request");
+        self.new_request_of(parent, Protocol::Http, window, cx)
+    }
+
+    fn new_request_of(
+        &mut self,
+        parent: Option<Id>,
+        protocol: Protocol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = match protocol {
+            Protocol::Http => "Nova request",
+            Protocol::WebSocket => "Novo WebSocket",
+            Protocol::Grpc => "Nova chamada gRPC",
+        };
+        let mut req = blank_request(parent, name);
+        req.protocol = protocol;
+        match protocol {
+            Protocol::Http => {}
+            Protocol::WebSocket => {
+                req.url = "ws://localhost:8080".into();
+                req.body = Body::Json {
+                    text: "{\n  \"tipo\": \"ping\"\n}".into(),
+                };
+            }
+            Protocol::Grpc => {
+                req.url = "localhost:50051".into();
+                req.grpc = Some(Default::default());
+                req.body = Body::Json { text: "{}".into() };
+            }
+        }
         self.report(self.store.save_request(&req));
         self.add_view(&req, window, cx);
         if let Some(p) = parent {
@@ -900,7 +930,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let v = view.read(cx);
-        let (id, name, method) = (v.id, v.name(), v.method(cx));
+        let (id, name) = (v.id, v.name());
+        let (tag, tag_color) = theme::request_tag(v.protocol(), v.method(cx));
         let selected = self.selected == Some(Item::Request(id));
         let t = cx.theme();
         let (fg, active_bg, hover_bg) = (t.sidebar_foreground, t.sidebar_accent, t.list_hover);
@@ -926,8 +957,8 @@ impl Workspace {
                     .flex_shrink_0()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(theme::method_color(method))
-                    .child(theme::method_short(method)),
+                    .text_color(tag_color)
+                    .child(tag),
             )
             .child(div().flex_1().truncate().text_color(fg).child(name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -938,7 +969,7 @@ impl Workspace {
                 Dragged {
                     item: Item::Request(id),
                     label: name,
-                    tag: Some((method.as_str().into(), theme::method_color(method))),
+                    tag: Some((tag.into(), tag_color)),
                 },
                 |d, _, _, cx| cx.new(|_| DragPreview(d.clone())),
             )
@@ -1164,27 +1195,32 @@ impl Workspace {
                     .child(div().flex_1().child(Input::new(&self.filter).small()))
                     .child(Button::new("new-item").small().label("+").dropdown_menu(
                         move |menu, _, _| {
-                            let (a, b, c) = (ws.clone(), ws.clone(), ws.clone());
-                            menu.item(PopupMenuItem::new("Nova request").on_click(
-                                move |_, window, cx| {
-                                    let _ = a.update(cx, |this, cx| {
+                            let (b, c) = (ws.clone(), ws.clone());
+                            let new = |label: &'static str, protocol: Protocol| {
+                                let ws = ws.clone();
+                                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                    let _ = ws.update(cx, |this, cx| {
                                         let parent = this.target_folder(cx);
-                                        this.new_request(parent, window, cx)
+                                        this.new_request_of(parent, protocol, window, cx)
                                     });
-                                },
-                            ))
-                            .item(PopupMenuItem::new("Nova pasta").on_click(move |_, _, cx| {
-                                let _ = b.update(cx, |this, cx| {
-                                    let parent = this.target_folder(cx);
-                                    this.new_folder(parent, cx)
-                                });
-                            }))
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("Importar…").on_click(move |_, window, cx| {
-                                    let _ = c.update(cx, |this, cx| this.open_import(window, cx));
-                                }),
-                            )
+                                })
+                            };
+                            menu.item(new("Nova request HTTP", Protocol::Http))
+                                .item(new("Novo WebSocket", Protocol::WebSocket))
+                                .item(new("Nova chamada gRPC", Protocol::Grpc))
+                                .item(PopupMenuItem::new("Nova pasta").on_click(move |_, _, cx| {
+                                    let _ = b.update(cx, |this, cx| {
+                                        let parent = this.target_folder(cx);
+                                        this.new_folder(parent, cx)
+                                    });
+                                }))
+                                .separator()
+                                .item(PopupMenuItem::new("Importar…").on_click(
+                                    move |_, window, cx| {
+                                        let _ =
+                                            c.update(cx, |this, cx| this.open_import(window, cx));
+                                    },
+                                ))
                         },
                     )),
             )
@@ -1302,6 +1338,8 @@ fn blank_request(parent: Option<Id>, name: &str) -> Request {
 
 fn blank_request_ordered(parent: Option<Id>, name: &str, order: String) -> Request {
     Request {
+        protocol: Default::default(),
+        grpc: None,
         id: Id::new(),
         parent,
         order,

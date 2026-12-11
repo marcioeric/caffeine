@@ -8,12 +8,14 @@ rust-version.workspace = true
 [dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "form", "multipart", "query", "gzip", "brotli", "deflate", "zstd"] }
 caffeine-core.workspace = true
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "time", "sync"] }
 
 [dev-dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
 
 [lints]

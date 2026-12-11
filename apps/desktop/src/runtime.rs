@@ -22,7 +22,6 @@ pub fn init() {
 
 /// Roda `fut` no runtime de rede e devolve um receptor que funciona em
 /// qualquer executor (inclusive o do GPUI).
-#[allow(dead_code)]
 pub fn spawn<F, T>(fut: F) -> oneshot::Receiver<T>
 where
     F: Future<Output = T> + Send + 'static,

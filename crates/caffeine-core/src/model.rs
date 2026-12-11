@@ -48,6 +48,41 @@ pub struct Request {
     pub body: Body,
     #[serde(default)]
     pub auth: Auth,
+    /// HTTP (padrão), WebSocket ou gRPC.
+    #[serde(default, skip_serializing_if = "Protocol::is_http")]
+    pub protocol: Protocol,
+    /// Configuração de gRPC (só quando `protocol` é gRPC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<GrpcConfig>,
+}
+
+/// Protocolo de uma request. Em WebSocket e gRPC o `body` guarda a
+/// mensagem a enviar (texto ou JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Http,
+    #[serde(rename = "websocket")]
+    WebSocket,
+    Grpc,
+}
+
+impl Protocol {
+    pub fn is_http(&self) -> bool {
+        *self == Protocol::Http
+    }
+}
+
+/// Onde achar o schema e qual método chamar numa request gRPC.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GrpcConfig {
+    /// Arquivo `.proto`. Sem ele, o schema vem da reflection do servidor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
+    /// Método completo, como `pacote.Servico/Metodo`.
+    #[serde(default)]
+    pub method: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

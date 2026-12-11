@@ -350,6 +350,8 @@ mod tests {
 
     fn request(name: &str, parent: Option<Id>, order: &str) -> Request {
         Request {
+            protocol: Default::default(),
+            grpc: None,
             id: Id::new(),
             parent,
             order: order.into(),

@@ -1,6 +1,7 @@
 //! Uma request aberta: barra de URL, abas da request e painel de resposta.
 
-use caffeine_core::{Auth, KeyValue, Method, Request, Scope};
+use caffeine_core::{Auth, Body, GrpcConfig, KeyValue, Method, Protocol, Request, Scope};
+use caffeine_http::ws::{self, WsEvent, WsHandle};
 use caffeine_http::{
     Client, HttpError, Progress, Response, Settings, SseEvent, human_duration, human_size,
 };
@@ -14,11 +15,12 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt};
+use gpui_kit::component::{ActiveTheme, Disableable as _, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::kv_editor::{KvChanged, KvEditor};
+use crate::message_log::{Dir, LogEntry, render_log};
 use crate::runtime;
 use crate::theme;
 
@@ -85,6 +87,14 @@ impl Live {
     }
 }
 
+/// Estado da conexão WebSocket.
+enum Conn {
+    Idle,
+    Connecting,
+    Open(WsHandle),
+    Closed,
+}
+
 /// Algo na request mudou: a barra lateral redesenha e o workspace salva.
 pub struct RequestChanged;
 
@@ -132,6 +142,16 @@ pub struct RequestView {
     from_history: Option<i64>,
     /// Eventos SSE da resposta mostrada (vazio se não for stream).
     events: Vec<SseEvent>,
+    protocol: Protocol,
+    grpc: Option<GrpcConfig>,
+    /// Mensagem a enviar no WebSocket ou no gRPC.
+    message: Entity<EditorState>,
+    conn: Conn,
+    /// Status e headers do handshake do WebSocket.
+    conn_head: Option<(u16, Vec<(String, String)>)>,
+    log: Vec<LogEntry>,
+    /// Variáveis da última conexão, para resolver `{{ }}` nas mensagens.
+    scope: Option<Scope>,
     _subs: Vec<Subscription>,
 }
 
@@ -164,6 +184,17 @@ impl RequestView {
         let query = cx.new(|cx| KvEditor::new(&req.query, "nome", "valor", window, cx));
         let headers = cx.new(|cx| KvEditor::new(&req.headers, "Header", "valor", window, cx));
         let auth = cx.new(|cx| AuthEditor::new(&req.auth, window, cx));
+        let message_text = match &req.body {
+            Body::Json { text } | Body::Raw { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        let message = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .placeholder("Mensagem (texto ou JSON)")
+                .default_value(message_text)
+        });
         let response_body = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("json")
@@ -217,6 +248,17 @@ impl RequestView {
                 cx.emit(RequestChanged);
                 cx.notify();
             }),
+            cx.subscribe_in(
+                &message,
+                window,
+                |this, _, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::Change => cx.emit(RequestChanged),
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => this.send_message(cx),
+                    _ => {}
+                },
+            ),
             cx.subscribe(&query, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
             cx.subscribe(&headers, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
         ];
@@ -241,6 +283,13 @@ impl RequestView {
             history: Vec::new(),
             from_history: None,
             events: Vec::new(),
+            protocol: req.protocol,
+            grpc: req.grpc.clone(),
+            message,
+            conn: Conn::Idle,
+            conn_head: None,
+            log: Vec::new(),
+            scope: None,
             _subs: subs,
         };
         this.sync_path_params(&req.path_params, window, cx);
@@ -281,6 +330,10 @@ impl RequestView {
 
     pub fn name(&self) -> SharedString {
         self.name.clone()
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
     }
 
     pub fn method(&self, cx: &App) -> Method {
@@ -328,6 +381,8 @@ impl RequestView {
     /// Lê a tela e monta a request do modelo.
     pub fn to_request(&self, cx: &App) -> Request {
         Request {
+            protocol: self.protocol,
+            grpc: self.grpc.clone(),
             id: self.id,
             parent: self.parent,
             order: self.order.clone(),
@@ -345,13 +400,24 @@ impl RequestView {
                 .collect(),
             query: self.query.read(cx).items(cx),
             headers: self.headers.read(cx).items(cx),
-            body: self.body.read(cx).body(cx),
+            body: if self.protocol.is_http() {
+                self.body.read(cx).body(cx)
+            } else {
+                Body::Json {
+                    text: self.message.read(cx).value().to_string(),
+                }
+            },
             auth: self.auth.read(cx).auth(cx),
         }
     }
 
+    /// Conectando, conectado ou esperando resposta: o botão principal não envia de novo.
+    fn busy(&self) -> bool {
+        self.response.busy() || matches!(self.conn, Conn::Connecting | Conn::Open(_))
+    }
+
     pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.response.busy() {
+        if !self.busy() {
             cx.emit(SendRequested);
         }
     }
@@ -364,11 +430,30 @@ impl RequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.response.busy() {
+        if self.busy() {
             return;
         }
         let mut req = self.to_request(cx);
         req.headers = caffeine_core::merge_headers(req.parent, folders, &req.headers);
+        if !self.protocol.is_http() {
+            // A mensagem é resolvida na hora de enviar, não na conexão.
+            req.body = Body::None;
+            match caffeine_core::resolve(&req, &scope, &inherited_auth) {
+                Ok(r) => {
+                    self.scope = Some(scope);
+                    match self.protocol {
+                        Protocol::WebSocket => self.connect_ws(r, window, cx),
+                        _ => self.call_grpc(r, window, cx),
+                    }
+                }
+                Err(e) => {
+                    self.log
+                        .push(LogEntry::new(Dir::Error, e.to_string(), Default::default()));
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let resolved = match caffeine_core::resolve(&req, &scope, &inherited_auth) {
             Ok(r) => r,
             Err(e) => {
@@ -456,6 +541,160 @@ impl RequestView {
             });
         })
         .detach();
+    }
+
+    fn connect_ws(
+        &mut self,
+        r: caffeine_core::ResolvedRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.conn = Conn::Connecting;
+        self.conn_head = None;
+        self.log.clear();
+        self.response_tab = 0;
+        self.log.push(LogEntry::new(
+            Dir::Info,
+            format!("Conectando a {}…", r.url),
+            Default::default(),
+        ));
+        cx.notify();
+        let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
+        let rx = runtime::spawn(async move { ws::connect(&r.url, &r.headers, etx).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    let ok = match result {
+                        Ok(Ok(handle)) => {
+                            this.conn = Conn::Open(handle);
+                            true
+                        }
+                        Ok(Err(e)) => {
+                            this.conn = Conn::Closed;
+                            this.log
+                                .push(LogEntry::new(Dir::Error, e, Default::default()));
+                            false
+                        }
+                        Err(_) => {
+                            this.conn = Conn::Closed;
+                            false
+                        }
+                    };
+                    cx.notify();
+                    ok
+                })
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            while let Some(ev) = erx.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    this.on_ws_event(ev);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn call_grpc(
+        &mut self,
+        _r: caffeine_core::ResolvedRequest,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.log.push(LogEntry::new(
+            Dir::Error,
+            "gRPC ainda não",
+            Default::default(),
+        ));
+        cx.notify();
+    }
+
+    fn on_ws_event(&mut self, ev: WsEvent) {
+        match ev {
+            WsEvent::Open { status, headers } => {
+                self.log.push(LogEntry::new(
+                    Dir::Info,
+                    format!("Conectado ({status} Switching Protocols)"),
+                    Default::default(),
+                ));
+                self.conn_head = Some((status, headers));
+            }
+            WsEvent::Message {
+                dir,
+                text,
+                binary,
+                at,
+            } => {
+                let dir = match dir {
+                    ws::Direction::Sent => Dir::Sent,
+                    ws::Direction::Received => Dir::Received,
+                };
+                let text = if binary {
+                    format!("(binário) {text}")
+                } else {
+                    text
+                };
+                self.log.push(LogEntry::new(dir, text, at));
+            }
+            WsEvent::Closed { code, reason, at } => {
+                self.conn = Conn::Closed;
+                let code = code.map(|c| format!(" · código {c}")).unwrap_or_default();
+                let reason = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {reason}")
+                };
+                self.log.push(LogEntry::new(
+                    Dir::Info,
+                    format!("Desconectado{code}{reason}"),
+                    at,
+                ));
+            }
+            WsEvent::Error(e) => {
+                let at = self.log.last().map(|l| l.at).unwrap_or_default();
+                self.log.push(LogEntry::new(Dir::Error, e, at));
+            }
+        }
+    }
+
+    /// Envia a mensagem do editor (WebSocket aberto) ou faz a chamada (gRPC).
+    fn send_message(&mut self, cx: &mut Context<Self>) {
+        match self.protocol {
+            Protocol::WebSocket => {
+                let Conn::Open(handle) = &self.conn else {
+                    return;
+                };
+                let raw = self.message.read(cx).value().to_string();
+                let text = match &self.scope {
+                    Some(scope) => caffeine_core::interpolate(&raw, scope),
+                    None => Ok(raw),
+                };
+                match text {
+                    Ok(text) => {
+                        handle.send(text);
+                    }
+                    Err(e) => {
+                        let at = self.log.last().map(|l| l.at).unwrap_or_default();
+                        self.log.push(LogEntry::new(Dir::Error, e.to_string(), at));
+                        cx.notify();
+                    }
+                }
+            }
+            Protocol::Grpc => cx.emit(SendRequested),
+            Protocol::Http => {}
+        }
+    }
+
+    fn disconnect(&mut self) {
+        if let Conn::Open(handle) = &self.conn {
+            handle.close();
+        }
     }
 
     /// Fecha o stream SSE aberto.
@@ -558,9 +797,17 @@ impl RequestView {
 
     /// Barra única: método, URL e Enviar numa faixa contínua, sem caixas separadas.
     fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = theme::method_color(self.method(cx));
-        let loading = self.response.busy();
-        let streaming = matches!(self.response, ResponseState::Streaming(_));
+        let (tag, color) = theme::request_tag(self.protocol, self.method(cx));
+        let loading = self.response.busy() || matches!(self.conn, Conn::Connecting);
+        // "Parar" vale para SSE e para fechar o WebSocket.
+        let streaming = matches!(self.response, ResponseState::Streaming(_))
+            || matches!(self.conn, Conn::Open(_));
+        let (go, going, stop) = match self.protocol {
+            Protocol::Http => ("Enviar", "Enviando…", "Parar"),
+            Protocol::WebSocket => ("Conectar", "Conectando…", "Desconectar"),
+            Protocol::Grpc => ("Chamar", "Chamando…", "Parar"),
+        };
+        let http = self.protocol.is_http();
         let t = cx.theme();
         let (border, divider, bar_bg, hover_bg) =
             (t.border, t.input, t.secondary, t.secondary_hover);
@@ -585,17 +832,20 @@ impl RequestView {
                     .text_color(color)
                     .font_weight(FontWeight::BOLD)
                     .hover(|s| s.bg(hover_bg))
-                    .child(
-                        // O Select ocupa toda a altura do pai; uma caixa de 32 px o centraliza.
-                        div().w_full().h(px(32.)).child(
-                            Select::new(&self.method)
-                                .id("method")
-                                .appearance(false)
-                                .menu_width(px(140.))
-                                .w_full()
-                                .h(px(32.)),
-                        ),
-                    ),
+                    .when(http, |d| {
+                        d.child(
+                            // O Select ocupa toda a altura do pai; uma caixa de 32 px o centraliza.
+                            div().w_full().h(px(32.)).child(
+                                Select::new(&self.method)
+                                    .id("method")
+                                    .appearance(false)
+                                    .menu_width(px(140.))
+                                    .w_full()
+                                    .h(px(32.)),
+                            ),
+                        )
+                    })
+                    .when(!http, |d| d.justify_center().child(tag)),
             )
             .child(
                 div()
@@ -610,7 +860,7 @@ impl RequestView {
                 div()
                     .id("send")
                     .h_full()
-                    .w(px(104.))
+                    .w(px(if http { 104. } else { 120. }))
                     .flex_shrink_0()
                     .h_flex()
                     .items_center()
@@ -622,15 +872,17 @@ impl RequestView {
                     .when(!loading || streaming, |d| d.hover(|s| s.opacity(0.85)))
                     .when(loading && !streaming, |d| d.opacity(0.6))
                     .child(if streaming {
-                        "Parar"
+                        stop
                     } else if loading {
-                        "Enviando…"
+                        going
                     } else {
-                        "Enviar"
+                        go
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         if matches!(this.response, ResponseState::Streaming(_)) {
                             this.stop()
+                        } else if matches!(this.conn, Conn::Open(_)) {
+                            this.disconnect()
                         } else {
                             this.send(window, cx)
                         }
@@ -651,6 +903,7 @@ impl RequestView {
             }
         };
         let content = match self.request_tab {
+            0 if !self.protocol.is_http() => self.render_message_tab(cx),
             0 => div()
                 .size_full()
                 .child(self.body.clone())
@@ -714,7 +967,9 @@ impl RequestView {
                 TabBar::new("request-tabs")
                     .selected_index(self.request_tab)
                     .children([
-                        Tab::new().label(if body_label.is_some() {
+                        Tab::new().label(if !self.protocol.is_http() {
+                            "Mensagem"
+                        } else if body_label.is_some() {
                             "Body ●"
                         } else {
                             "Body"
@@ -731,7 +986,154 @@ impl RequestView {
             .child(div().flex_1().min_h_0().child(content))
     }
 
-    fn render_response(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Editor da mensagem com o botão de enviar embaixo (WebSocket e gRPC).
+    fn render_message_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = match self.protocol {
+            Protocol::WebSocket => matches!(self.conn, Conn::Open(_)),
+            _ => !self.busy(),
+        };
+        let (hint, label) = match self.protocol {
+            Protocol::WebSocket if open => (
+                "Ctrl+Enter envia · aceita {{ variáveis }}",
+                "Enviar mensagem",
+            ),
+            Protocol::WebSocket => ("Conecte para enviar mensagens", "Enviar mensagem"),
+            _ => ("Ctrl+Enter chama o método · JSON da mensagem", "Chamar"),
+        };
+        let t = cx.theme();
+        div()
+            .v_flex()
+            .size_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(&self.message).h_full().bordered(false)),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(hint),
+                    )
+                    .child(
+                        Button::new("send-message")
+                            .primary()
+                            .small()
+                            .label(label)
+                            .disabled(!open)
+                            .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_connection(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (muted, border, secondary) = (t.muted_foreground, t.border, t.secondary);
+        let (label, color) = match &self.conn {
+            Conn::Idle => ("Desconectado", muted),
+            Conn::Connecting => ("Conectando…", theme::brand()),
+            Conn::Open(_) => ("Conectado", theme::connected()),
+            Conn::Closed => ("Desconectado", muted),
+        };
+        let open = matches!(self.conn, Conn::Open(_));
+        let count = LogEntry::count_messages(&self.log);
+        let headers = self
+            .conn_head
+            .as_ref()
+            .map(|(_, h)| h.clone())
+            .unwrap_or_default();
+        let content = if self.response_tab == 0 {
+            render_log(&self.log, "Conecte para trocar mensagens", cx)
+        } else {
+            render_headers(&headers, cx)
+        };
+        div()
+            .v_flex()
+            .size_full()
+            .child(
+                div()
+                    .h_flex()
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .bg(secondary)
+                    .px_3()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .when(open, |d| d.bg(color).text_color(white()))
+                            .when(!open, |d| {
+                                d.border_1().border_color(border).text_color(color)
+                            })
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(div().text_sm().text_color(muted).child(match count {
+                        0 => "nenhuma mensagem".to_string(),
+                        1 => "1 mensagem".to_string(),
+                        n => format!("{n} mensagens"),
+                    }))
+                    .child(div().flex_1())
+                    .when(!self.log.is_empty(), |d| {
+                        d.child(
+                            Button::new("clear-log")
+                                .ghost()
+                                .small()
+                                .label("Limpar")
+                                .text_color(muted)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.log.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                TabBar::new("connection-tabs")
+                    .selected_index(self.response_tab.min(1))
+                    .children([
+                        Tab::new().label(format!("Mensagens ({count})")),
+                        Tab::new().label(format!("Headers ({})", headers.len())),
+                    ])
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.response_tab = *ix;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(content))
+            .into_any_element()
+    }
+
+    fn render_response(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.protocol == Protocol::WebSocket {
+            return self.render_connection(cx);
+        }
+        self.render_http_response(cx).into_any_element()
+    }
+
+    fn render_http_response(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let header = div()
@@ -852,28 +1254,7 @@ impl RequestView {
                         )
                         .into_any_element()
                 } else {
-                    div()
-                        .id("response-headers")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .p_3()
-                        .v_flex()
-                        .gap_1()
-                        .children(res.headers.iter().map(|(k, v)| {
-                            div()
-                                .h_flex()
-                                .gap_3()
-                                .text_sm()
-                                .child(
-                                    div()
-                                        .w(px(200.))
-                                        .flex_shrink_0()
-                                        .text_color(muted)
-                                        .child(k.clone()),
-                                )
-                                .child(div().flex_1().child(v.clone()))
-                        }))
-                        .into_any_element()
+                    render_headers(&res.headers, cx)
                 };
                 let when = self.from_history.map(|t| {
                     div()
@@ -949,6 +1330,33 @@ pub fn relative_time(now_ms: i64, then_ms: i64) -> String {
             }
         }
     }
+}
+
+/// Tabela de headers (ou metadata) de uma resposta.
+fn render_headers(headers: &[(String, String)], cx: &App) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .id("response-headers")
+        .size_full()
+        .overflow_y_scroll()
+        .p_3()
+        .v_flex()
+        .gap_1()
+        .children(headers.iter().map(|(k, v)| {
+            div()
+                .h_flex()
+                .gap_3()
+                .text_sm()
+                .child(
+                    div()
+                        .w(px(200.))
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .child(k.clone()),
+                )
+                .child(div().flex_1().child(v.clone()))
+        }))
+        .into_any_element()
 }
 
 /// Lista de eventos SSE: instante de chegada, tipo e dados (JSON formatado).

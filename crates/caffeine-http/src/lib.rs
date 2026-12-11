@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 
 mod sse;
+pub mod ws;
 
 pub use sse::{SseEvent, SseParser, is_event_stream, parse_sse};
 

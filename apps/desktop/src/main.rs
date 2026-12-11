@@ -6,6 +6,7 @@ mod env_editor;
 mod folder_view;
 mod import_panel;
 mod kv_editor;
+mod message_log;
 mod request_view;
 mod runtime;
 mod theme;
