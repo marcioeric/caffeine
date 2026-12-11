@@ -37,3 +37,26 @@ pub fn brand() -> Hsla {
 pub fn error() -> Hsla {
     hsla(0., 0.65, 0.5, 1.)
 }
+
+/// Ajustes do Caffeine sobre o tema escuro do gpui-kit.
+///
+/// Regra de UI: toda modal escurece e "apaga" o fundo. O GPUI ainda não tem
+/// desfoque de fundo (backdrop blur), então usamos um véu escuro forte.
+pub fn apply_overrides(cx: &mut gpui_kit::App) {
+    use gpui_kit::component::theme::Theme;
+    let theme = Theme::global_mut(cx);
+    let hover = hsla(30. / 360., 0.5, 0.62, 1.);
+    let active = hsla(30. / 360., 0.5, 0.52, 1.);
+    let on_brand = hsla(0., 0., 0.05, 1.);
+    theme.overlay = hsla(0., 0., 0.02, 0.72);
+    theme.primary = brand();
+    theme.primary_hover = hover;
+    theme.primary_active = active;
+    theme.primary_foreground = on_brand;
+    // Botões leem os "tokens", que guardam cor e fundo.
+    let t = &mut theme.tokens;
+    t.button_primary = brand().into();
+    t.button_primary_hover = hover.into();
+    t.button_primary_active = active.into();
+    t.button_primary_foreground = on_brand.into();
+}

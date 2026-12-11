@@ -4,7 +4,7 @@
 use caffeine_core::{Environment, KeyValue, Variable};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt};
+use gpui_kit::component::{ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -123,57 +123,93 @@ impl EnvEditor {
     }
 }
 
+/// Cor do marcador de cada ambiente na lista.
+fn env_color(ix: usize, is_base: bool) -> Hsla {
+    if is_base {
+        return crate::theme::brand();
+    }
+    const PALETTE: [u32; 6] = [0x6cb6ff, 0x57d9a3, 0xc792ea, 0xf5a623, 0xff6b6b, 0x4dd0e1];
+    gpui_kit::rgb(PALETTE[(ix + PALETTE.len() - 1) % PALETTE.len()]).into()
+}
+
 impl Render for EnvEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        let (border, active_bg, hover_bg, muted) =
-            (t.border, t.list_active, t.list_hover, t.muted_foreground);
+        let (border, side_bg, active_bg, hover_bg, muted, fg) = (
+            t.border,
+            t.sidebar,
+            t.sidebar_accent,
+            t.list_hover,
+            t.muted_foreground,
+            t.foreground,
+        );
         let list = self.rows.iter().enumerate().map(|(ix, row)| {
             let label = row.name.read(cx).value().to_string();
             let selected = ix == self.selected;
+            let count = row.vars.read(cx).active_count(cx);
             div()
                 .id(("env", ix))
+                .h_flex()
+                .h(px(34.))
                 .px_3()
-                .py_1p5()
+                .gap_2()
+                .items_center()
+                .rounded_md()
                 .text_sm()
                 .cursor_pointer()
                 .when(selected, |d| d.bg(active_bg))
                 .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
-                .child(if row.env.is_base {
-                    format!("{label} (base)")
-                } else {
-                    label
-                })
+                .child(
+                    div()
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(env_color(ix, row.env.is_base)),
+                )
+                .child(div().flex_1().truncate().text_color(fg).child(label))
+                .child(div().text_xs().text_color(muted).child(count.to_string()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected = ix;
                     cx.notify();
                 }))
         });
         let current = self.rows.get(self.selected);
-        let is_base = current.is_some_and(|r| r.env.is_base);
+        let selected_ix = self.selected;
+        let caps = |label: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child(label)
+        };
 
         div()
             .h_flex()
-            .h(px(420.))
+            .h(px(480.))
             .w_full()
-            .items_start()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(border)
             .child(
                 div()
                     .v_flex()
-                    .w(px(180.))
+                    .w(px(220.))
                     .h_full()
+                    .p_2()
+                    .gap_0p5()
+                    .bg(side_bg)
                     .border_r_1()
                     .border_color(border)
+                    .child(div().px_3().pt_1().pb_2().child(caps("AMBIENTES")))
                     .children(list)
                     .child(div().flex_1())
                     .child(
-                        div().p_2().child(
-                            Button::new("env-add")
-                                .small()
-                                .w_full()
-                                .label("+ Novo ambiente")
-                                .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
-                        ),
+                        Button::new("env-add")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .label("+ Novo ambiente")
+                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
                     ),
             )
             .child(
@@ -184,33 +220,68 @@ impl Render for EnvEditor {
                     .overflow_y_scroll()
                     .v_flex()
                     .when_some(current, |d, row| {
+                        let is_base = row.env.is_base;
                         d.child(
                             div()
                                 .h_flex()
-                                .gap_2()
-                                .p_2()
-                                .child(div().flex_1().child(Input::new(&row.name).small().disabled(is_base)))
-                                .child(
-                                    Button::new("env-del")
-                                        .small()
-                                        .danger()
-                                        .label("Excluir")
-                                        .disabled(is_base)
-                                        .on_click(cx.listener(|this, _, _, cx| this.remove_selected(cx))),
-                                ),
+                                .gap_3()
+                                .px_4()
+                                .pt_4()
+                                .items_center()
+                                .child(div().size(px(12.)).rounded_full().bg(env_color(selected_ix, is_base)))
+                                .child(if is_base {
+                                    div()
+                                        .flex_1()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(row.name.read(cx).value().to_string())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(Input::new(&row.name).appearance(false))
+                                        .into_any_element()
+                                })
+                                .when(!is_base, |d| {
+                                    d.child(
+                                        Button::new("env-del")
+                                            .ghost()
+                                            .small()
+                                            .label("Excluir")
+                                            .text_color(crate::theme::error())
+                                            .on_click(cx.listener(|this, _, _, cx| this.remove_selected(cx))),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .px_3()
-                                .text_xs()
+                                .px_4()
+                                .pt_1()
+                                .pb_3()
+                                .text_sm()
                                 .text_color(muted)
                                 .child(if is_base {
-                                    "Valem em todos os ambientes. Use com {{ nome }} na URL, headers ou body."
+                                    "Valem em todos os ambientes. Use {{ nome }} na URL, nos headers ou no body."
                                 } else {
-                                    "Sobrescrevem as variáveis do ambiente base quando este ambiente está ativo."
+                                    "Quando este ambiente está ativo, estas variáveis substituem as do Base."
                                 }),
                         )
-                        .child(row.vars.clone())
+                        .child(
+                            div()
+                                .h_flex()
+                                .px_4()
+                                .gap_2()
+                                .pb_1()
+                                .border_b_1()
+                                .border_color(border)
+                                .child(div().w(px(16.)))
+                                .child(div().flex_1().child(caps("VARIÁVEL")))
+                                .child(div().flex_1().child(caps("VALOR")))
+                                .child(div().w(px(24.))),
+                        )
+                        .child(div().px_2().pt_1().child(row.vars.clone()))
                     }),
             )
     }

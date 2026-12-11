@@ -447,7 +447,18 @@ impl Workspace {
         );
         self._subs.push(sub);
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("Ambientes").w(px(760.)).child(editor.clone())
+            dialog
+                .title("Gerenciar ambientes")
+                .w(px(860.))
+                .child(editor.clone())
+                .child(
+                    div().h_flex().justify_end().pt_3().child(
+                        Button::new("envs-done")
+                            .primary()
+                            .label("Concluído")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
         });
     }
 
