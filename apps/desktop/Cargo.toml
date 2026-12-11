@@ -10,6 +10,7 @@ name = "caffeine"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 caffeine-core.workspace = true
 caffeine-http.workspace = true
 caffeine-import.workspace = true

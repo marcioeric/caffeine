@@ -151,9 +151,16 @@ impl Ctx {
                 path: str_at(b, "fileName").to_string(),
             },
             "application/graphql" => {
-                self.warn("Bodies GraphQL viraram JSON com query e variables.".into());
-                let text = self.t(str_at(b, "text"));
-                Body::Json { text }
+                // O Insomnia guarda {"query": ..., "variables": {...}} como texto.
+                let raw = self.t(str_at(b, "text"));
+                let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                Body::Graphql {
+                    query: v.get("query").map(text).unwrap_or(raw),
+                    variables: match v.get("variables") {
+                        Some(Value::Null) | None => String::new(),
+                        Some(vars) => serde_json::to_string_pretty(vars).unwrap_or_default(),
+                    },
+                }
             }
             _ => {
                 let text = self.t(str_at(b, "text"));
@@ -472,6 +479,22 @@ environments:
       data:
         base_url: https://prod.x.com
 "#;
+
+    #[test]
+    fn graphql_body() {
+        let doc = r#"{"_type":"export","resources":[
+          {"_id":"wrk","_type":"workspace","name":"G"},
+          {"_id":"r","_type":"request","parentId":"wrk","name":"q","method":"POST","url":"https://x/graphql",
+           "body":{"mimeType":"application/graphql","text":"{\"query\":\"{ me { id } }\",\"variables\":{\"a\":1}}"}}]}"#;
+        let got = crate::import(doc).unwrap();
+        match &got.requests[0].body {
+            Body::Graphql { query, variables } => {
+                assert_eq!(query, "{ me { id } }");
+                assert!(variables.contains("\"a\": 1"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn imports_v5() {

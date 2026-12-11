@@ -7,6 +7,25 @@ use std::time::{Duration, Instant};
 
 use caffeine_core::{ResolvedBody, ResolvedPart, ResolvedRequest};
 use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
+
+mod sse;
+
+pub use sse::{SseEvent, SseParser, is_event_stream, parse_sse};
+
+/// Avisos durante o envio, para mostrar a resposta enquanto ela chega.
+#[derive(Debug, Clone)]
+pub enum Progress {
+    /// Status e headers chegaram; o corpo ainda está vindo.
+    Head {
+        status: u16,
+        reason: String,
+        http_version: String,
+        headers: Vec<(String, String)>,
+    },
+    /// Um evento SSE completo.
+    Event(SseEvent),
+}
 
 #[derive(Debug, Error)]
 pub enum HttpError {
@@ -62,6 +81,20 @@ pub struct Response {
 }
 
 impl Response {
+    /// Resposta `text/event-stream`?
+    pub fn is_sse(&self) -> bool {
+        is_event_stream(self.content_type())
+    }
+
+    /// Eventos SSE do corpo (vazio se não for `text/event-stream`).
+    pub fn events(&self) -> Vec<SseEvent> {
+        if self.is_sse() {
+            parse_sse(&self.body_text())
+        } else {
+            vec![]
+        }
+    }
+
     pub fn content_type(&self) -> Option<&str> {
         self.headers
             .iter()
@@ -109,6 +142,7 @@ impl Default for Settings {
 #[derive(Clone)]
 pub struct Client {
     inner: reqwest::Client,
+    timeout: Option<Duration>,
 }
 
 impl Client {
@@ -121,13 +155,26 @@ impl Client {
                 reqwest::redirect::Policy::none()
             })
             .tls_danger_accept_invalid_certs(!settings.verify_tls);
-        if let Some(t) = settings.timeout {
-            b = b.timeout(t);
-        }
-        Ok(Self { inner: b.build()? })
+        // O limite de tempo vale até os headers e para corpos comuns; um
+        // stream SSE pode ficar aberto o quanto quiser.
+        b = b.connect_timeout(Duration::from_secs(15));
+        Ok(Self {
+            inner: b.build()?,
+            timeout: settings.timeout,
+        })
     }
 
     pub async fn send(&self, req: &ResolvedRequest) -> Result<Response, HttpError> {
+        self.send_with_progress(req, None).await
+    }
+
+    /// Como [`Client::send`], avisando por `progress` quando os headers chegam
+    /// e a cada evento SSE.
+    pub async fn send_with_progress(
+        &self,
+        req: &ResolvedRequest,
+        progress: Option<UnboundedSender<Progress>>,
+    ) -> Result<Response, HttpError> {
         if req.url.trim().is_empty() {
             return Err(HttpError::InvalidUrl("URL vazia".into()));
         }
@@ -176,11 +223,14 @@ impl Client {
         };
 
         let start = Instant::now();
-        let res = rb.send().await?;
+        let limit = self.timeout.unwrap_or(Duration::from_secs(60 * 60 * 24));
+        let mut res = tokio::time::timeout(limit, rb.send())
+            .await
+            .map_err(|_| HttpError::Timeout)??;
         let status = res.status();
         let http_version = format!("{:?}", res.version());
         let url = res.url().to_string();
-        let headers = res
+        let headers: Vec<(String, String)> = res
             .headers()
             .iter()
             .map(|(k, v)| {
@@ -190,12 +240,47 @@ impl Client {
                 )
             })
             .collect();
-        let body = res.bytes().await?.to_vec();
+        let reason = status.canonical_reason().unwrap_or("").to_string();
+        if let Some(tx) = &progress {
+            let _ = tx.send(Progress::Head {
+                status: status.as_u16(),
+                reason: reason.clone(),
+                http_version: http_version.clone(),
+                headers: headers.clone(),
+            });
+        }
+        let ct = headers
+            .iter()
+            .find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str());
+        let mut body = Vec::new();
+        if is_event_stream(ct) {
+            // Stream: sem limite de tempo; cada evento sai assim que fecha.
+            let mut parser = SseParser::default();
+            while let Some(chunk) = res.chunk().await? {
+                body.extend_from_slice(&chunk);
+                let evs = parser.push(&String::from_utf8_lossy(&chunk), start.elapsed());
+                if let Some(tx) = &progress {
+                    for ev in evs {
+                        let _ = tx.send(Progress::Event(ev));
+                    }
+                }
+            }
+            if let (Some(ev), Some(tx)) = (parser.finish(start.elapsed()), &progress) {
+                let _ = tx.send(Progress::Event(ev));
+            }
+        } else {
+            let left = limit.saturating_sub(start.elapsed());
+            body = tokio::time::timeout(left, res.bytes())
+                .await
+                .map_err(|_| HttpError::Timeout)??
+                .to_vec();
+        }
         let elapsed = start.elapsed();
 
         Ok(Response {
             status: status.as_u16(),
-            reason: status.canonical_reason().unwrap_or("").to_string(),
+            reason,
             http_version,
             headers,
             body,

@@ -20,6 +20,8 @@ pub enum VarError {
     Unclosed(usize),
     #[error("parâmetro de path sem valor: :{0}")]
     MissingPathParam(String),
+    #[error("JSON inválido em {0}")]
+    InvalidJson(String),
 }
 
 /// Camadas de variáveis; a primeira camada vence.

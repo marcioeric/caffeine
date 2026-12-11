@@ -10,7 +10,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 caffeine-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "time", "sync"] }
 
 [dev-dependencies]
 axum.workspace = true

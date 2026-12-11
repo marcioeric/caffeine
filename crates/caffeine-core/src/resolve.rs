@@ -149,6 +149,23 @@ pub fn resolve(
                 .collect::<Result<_, VarError>>()?,
         ),
         Body::File { path } => ResolvedBody::File { path: i(path)? },
+        Body::Graphql { query, variables } => {
+            let vars_text = i(variables)?;
+            let vars = if vars_text.trim().is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(&vars_text)
+                    .map_err(|e| VarError::InvalidJson(format!("variables do GraphQL: {e}")))?
+            };
+            let mut payload = serde_json::json!({ "query": i(query)? });
+            if !vars.is_null() {
+                payload["variables"] = vars;
+            }
+            ResolvedBody::Text {
+                text: payload.to_string(),
+                content_type: "application/json".into(),
+            }
+        }
     };
 
     Ok(ResolvedRequest {
@@ -293,6 +310,28 @@ mod tests {
             },
             auth: Auth::Inherit,
         }
+    }
+
+    #[test]
+    fn graphql_becomes_json() {
+        let mut r = request();
+        r.body = Body::Graphql {
+            query: "query { user(id: \"{{env}}\") { name } }".into(),
+            variables: "{\"n\": 1}".into(),
+        };
+        let out = resolve(&r, &scope(), &Auth::None).unwrap();
+        let ResolvedBody::Text { text, content_type } = out.body else {
+            panic!()
+        };
+        assert_eq!(content_type, "application/json");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["query"], "query { user(id: \"dev\") { name } }");
+        assert_eq!(v["variables"]["n"], 1);
+        r.body = Body::Graphql {
+            query: "{ a }".into(),
+            variables: "{oops".into(),
+        };
+        assert!(resolve(&r, &scope(), &Auth::None).is_err());
     }
 
     fn scope() -> Scope {

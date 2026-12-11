@@ -91,6 +91,13 @@ pub enum Body {
     File {
         path: String,
     },
+    /// GraphQL: enviado como POST JSON `{"query", "variables"}`.
+    Graphql {
+        query: String,
+        /// JSON das variáveis (vazio = sem variáveis).
+        #[serde(default)]
+        variables: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

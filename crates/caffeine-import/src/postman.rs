@@ -233,17 +233,12 @@ fn body(ctx: &mut Ctx, b: &Value, headers: &[KeyValue]) -> Body {
             path: b.pointer("/file/src").map(text).unwrap_or_default(),
         },
         "graphql" => {
-            ctx.warn("Bodies GraphQL viraram JSON com query e variables.".into());
-            let query = b.pointer("/graphql/query").map(text).unwrap_or_default();
-            let vars = b
+            let query = ctx.t(&b.pointer("/graphql/query").map(text).unwrap_or_default());
+            let variables = ctx.t(&b
                 .pointer("/graphql/variables")
                 .map(text)
-                .unwrap_or_default();
-            let vars: Value = serde_json::from_str(&vars).unwrap_or(Value::Null);
-            let json = serde_json::json!({ "query": query, "variables": vars });
-            Body::Json {
-                text: serde_json::to_string_pretty(&json).unwrap_or_default(),
-            }
+                .unwrap_or_default());
+            Body::Graphql { query, variables }
         }
         _ => Body::None,
     }

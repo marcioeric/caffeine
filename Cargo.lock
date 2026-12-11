@@ -974,6 +974,7 @@ dependencies = [
  "caffeine-store",
  "dirs 6.0.0",
  "gpui-kit",
+ "serde_json",
  "tokio",
  "ulid",
 ]

@@ -9,13 +9,14 @@ use gpui_kit::*;
 
 use crate::kv_editor::{KvChanged, KvEditor};
 
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
     "Sem corpo",
     "JSON",
     "Texto",
     "Formulário",
     "Multipart",
     "Arquivo",
+    "GraphQL",
 ];
 
 /// O corpo mudou.
@@ -28,6 +29,8 @@ pub struct BodyEditor {
     form: Entity<KvEditor>,
     multipart: Entity<KvEditor>,
     file: Entity<InputState>,
+    gql_query: Entity<EditorState>,
+    gql_vars: Entity<EditorState>,
     _subs: Vec<Subscription>,
 }
 
@@ -86,6 +89,14 @@ impl BodyEditor {
                     .collect(),
                 String::new(),
             ),
+            Body::Graphql { .. } => (
+                6,
+                String::new(),
+                String::new(),
+                vec![],
+                vec![],
+                String::new(),
+            ),
             Body::File { path } => (
                 5,
                 String::new(),
@@ -111,6 +122,24 @@ impl BodyEditor {
                 .line_number(true)
                 .placeholder("Corpo da request")
                 .default_value(text)
+        });
+        let (gq, gv) = match body {
+            Body::Graphql { query, variables } => (query.clone(), variables.clone()),
+            _ => (String::new(), String::new()),
+        };
+        let gql_query = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("text")
+                .line_number(true)
+                .placeholder("query { … }")
+                .default_value(gq)
+        });
+        let gql_vars = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .placeholder("{ \"id\": 1 }")
+                .default_value(gv)
         });
         let ct = if ct.is_empty() {
             "text/plain".to_string()
@@ -140,13 +169,13 @@ impl BodyEditor {
                     cx.notify();
                 }),
             ];
-        subs.push(
-            cx.subscribe_in(&text, window, |_, _, ev: &InputEvent, _, cx| {
+        for e in [&text, &gql_query, &gql_vars] {
+            subs.push(cx.subscribe_in(e, window, |_, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.emit(BodyChanged);
                 }
-            }),
-        );
+            }));
+        }
         for i in [&content_type, &file] {
             subs.push(cx.subscribe_in(i, window, |_, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -164,6 +193,8 @@ impl BodyEditor {
             form,
             multipart,
             file,
+            gql_query,
+            gql_vars,
             _subs: subs,
         }
     }
@@ -230,6 +261,17 @@ impl BodyEditor {
             5 => Body::File {
                 path: self.file.read(cx).value().trim().to_string(),
             },
+            6 => {
+                let query = self.gql_query.read(cx).value().to_string();
+                if query.trim().is_empty() {
+                    Body::None
+                } else {
+                    Body::Graphql {
+                        query,
+                        variables: self.gql_vars.read(cx).value().to_string(),
+                    }
+                }
+            }
             _ => Body::None,
         }
     }
@@ -268,6 +310,35 @@ impl Render for BodyEditor {
                         .child("ARQUIVO ENVIADO COMO CORPO"),
                 )
                 .child(Input::new(&self.file).small())
+                .into_any_element(),
+            6 => div()
+                .v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Editor::new(&self.gql_query).h_full().bordered(false)),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .h(px(28.))
+                        .px_3()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(border)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child("VARIABLES (JSON)"),
+                )
+                .child(
+                    div()
+                        .h(px(160.))
+                        .flex_shrink_0()
+                        .child(Editor::new(&self.gql_vars).h_full().bordered(false)),
+                )
                 .into_any_element(),
             _ => div()
                 .p_3()

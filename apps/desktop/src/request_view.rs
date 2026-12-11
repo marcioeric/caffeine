@@ -1,7 +1,9 @@
 //! Uma request aberta: barra de URL, abas da request e painel de resposta.
 
 use caffeine_core::{Auth, KeyValue, Method, Request, Scope};
-use caffeine_http::{Client, HttpError, Response, Settings, human_duration, human_size};
+use caffeine_http::{
+    Client, HttpError, Progress, Response, Settings, SseEvent, human_duration, human_size,
+};
 use caffeine_store::HistorySummary;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -32,8 +34,55 @@ fn method_from_str(s: &str) -> Method {
 enum ResponseState {
     Empty,
     Loading,
+    /// Stream SSE aberto: eventos chegando ao vivo.
+    Streaming(Box<Live>),
     Done(Box<Response>),
     Failed(String),
+}
+
+impl ResponseState {
+    fn busy(&self) -> bool {
+        matches!(self, ResponseState::Loading | ResponseState::Streaming(_))
+    }
+}
+
+struct Live {
+    status: u16,
+    reason: String,
+    http_version: String,
+    headers: Vec<(String, String)>,
+    events: Vec<SseEvent>,
+    started: std::time::Instant,
+    url: String,
+    abort: tokio::task::AbortHandle,
+}
+
+impl Live {
+    /// Resposta montada com o que chegou até agora (ao parar o stream).
+    fn to_response(&self) -> Response {
+        let mut body = String::new();
+        for e in &self.events {
+            if let Some(id) = &e.id {
+                body.push_str(&format!("id: {id}\n"));
+            }
+            if e.event != "message" {
+                body.push_str(&format!("event: {}\n", e.event));
+            }
+            for line in e.data.lines() {
+                body.push_str(&format!("data: {line}\n"));
+            }
+            body.push('\n');
+        }
+        Response {
+            status: self.status,
+            reason: self.reason.clone(),
+            http_version: self.http_version.clone(),
+            headers: self.headers.clone(),
+            body: body.into_bytes(),
+            elapsed: self.started.elapsed(),
+            url: self.url.clone(),
+        }
+    }
 }
 
 /// Algo na request mudou: a barra lateral redesenha e o workspace salva.
@@ -81,6 +130,8 @@ pub struct RequestView {
     history: Vec<HistorySummary>,
     /// Quando a resposta na tela veio do histórico: quando ela foi recebida.
     from_history: Option<i64>,
+    /// Eventos SSE da resposta mostrada (vazio se não for stream).
+    events: Vec<SseEvent>,
     _subs: Vec<Subscription>,
 }
 
@@ -150,7 +201,15 @@ impl RequestView {
                     _ => {}
                 },
             ),
-            cx.subscribe(&body, |_, _, _: &BodyChanged, cx| {
+            cx.subscribe_in(&body, window, |this, body, _: &BodyChanged, window, cx| {
+                // GraphQL vai por POST: troca o método sozinho se ainda estiver em GET.
+                let is_gql = matches!(body.read(cx).body(cx), caffeine_core::Body::Graphql { .. });
+                if is_gql && this.method(cx) == Method::Get {
+                    let ix = METHODS.iter().position(|m| *m == "POST").unwrap_or(1);
+                    this.method.update(cx, |s, cx| {
+                        s.set_selected_index(Some(IndexPath::new(ix)), window, cx)
+                    });
+                }
                 cx.emit(RequestChanged);
                 cx.notify();
             }),
@@ -181,6 +240,7 @@ impl RequestView {
             response_body,
             history: Vec::new(),
             from_history: None,
+            events: Vec::new(),
             _subs: subs,
         };
         this.sync_path_params(&req.path_params, window, cx);
@@ -291,7 +351,7 @@ impl RequestView {
     }
 
     pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.response, ResponseState::Loading) {
+        if !self.response.busy() {
             cx.emit(SendRequested);
         }
     }
@@ -304,7 +364,7 @@ impl RequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.response, ResponseState::Loading) {
+        if self.response.busy() {
             return;
         }
         let mut req = self.to_request(cx);
@@ -321,29 +381,88 @@ impl RequestView {
         cx.notify();
         let method = resolved.method.as_str().to_string();
 
-        let rx = runtime::spawn(async move {
+        let url = resolved.url.clone();
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
+        let (rx, abort) = runtime::spawn_abortable(async move {
             let client = Client::new(&Settings::default())?;
-            client.send(&resolved).await
+            client.send_with_progress(&resolved, Some(ptx)).await
         });
+        let started = std::time::Instant::now();
+        // Avisos ao vivo: headers e eventos SSE.
         cx.spawn_in(window, async move |this, cx| {
-            let result: Result<Response, HttpError> = rx
-                .await
-                .unwrap_or_else(|_| Err(HttpError::Other("envio cancelado".into())));
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(res) => {
-                    cx.emit(ResponseReceived {
-                        method: method.clone(),
-                        response: Box::new(res.clone()),
-                    });
-                    this.show_response(res, None, window, cx);
-                }
-                Err(e) => {
-                    this.response = ResponseState::Failed(e.to_string());
+            while let Some(p) = prx.recv().await {
+                let alive = this.update_in(cx, |this, _, cx| {
+                    match p {
+                        Progress::Head {
+                            status,
+                            reason,
+                            http_version,
+                            headers,
+                        } => {
+                            let ct = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                                .map(|(_, v)| v.as_str());
+                            if caffeine_http::is_event_stream(ct) {
+                                this.response = ResponseState::Streaming(Box::new(Live {
+                                    status,
+                                    reason,
+                                    http_version,
+                                    headers,
+                                    events: vec![],
+                                    started,
+                                    url: url.clone(),
+                                    abort: abort.clone(),
+                                }));
+                                this.response_tab = 0;
+                            }
+                        }
+                        Progress::Event(ev) => {
+                            if let ResponseState::Streaming(live) = &mut this.response {
+                                live.events.push(ev);
+                            }
+                        }
+                    }
                     cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result: Option<Result<Response, HttpError>> = rx.await.ok();
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Parado pelo usuário: fica o que chegou até ali.
+                let result = match (result, &this.response) {
+                    (Some(r), _) => r,
+                    (None, ResponseState::Streaming(live)) => Ok(live.to_response()),
+                    (None, _) => Err(HttpError::Other("envio cancelado".into())),
+                };
+                match result {
+                    Ok(res) => {
+                        cx.emit(ResponseReceived {
+                            method: method.clone(),
+                            response: Box::new(res.clone()),
+                        });
+                        this.show_response(res, None, window, cx);
+                    }
+                    Err(e) => {
+                        this.response = ResponseState::Failed(e.to_string());
+                        cx.notify();
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    /// Fecha o stream SSE aberto.
+    fn stop(&mut self) {
+        if let ResponseState::Streaming(live) = &self.response {
+            live.abort.abort();
+        }
     }
 
     /// Mostra uma resposta, nova ou do histórico (`sent_at_ms`).
@@ -360,6 +479,20 @@ impl RequestView {
             state.set_highlighter(lang, cx);
             state.set_value(text, window, cx);
         });
+        let events = res.events();
+        if !events.is_empty() && self.events.is_empty() {
+            self.response_tab = 0;
+        }
+        // Eventos ao vivo guardam o instante de chegada; os do corpo não.
+        self.events = match &self.response {
+            ResponseState::Streaming(live) if live.events.len() == events.len() => {
+                live.events.clone()
+            }
+            _ => events,
+        };
+        if self.events.is_empty() && self.response_tab > 1 {
+            self.response_tab = 0;
+        }
         self.response = ResponseState::Done(Box::new(res));
         self.from_history = sent_at_ms;
         cx.notify();
@@ -426,7 +559,8 @@ impl RequestView {
     /// Barra única: método, URL e Enviar numa faixa contínua, sem caixas separadas.
     fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let color = theme::method_color(self.method(cx));
-        let loading = matches!(self.response, ResponseState::Loading);
+        let loading = self.response.busy();
+        let streaming = matches!(self.response, ResponseState::Streaming(_));
         let t = cx.theme();
         let (border, divider, bar_bg, hover_bg) =
             (t.border, t.input, t.secondary, t.secondary_hover);
@@ -485,10 +619,22 @@ impl RequestView {
                     .text_color(black())
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
-                    .when(!loading, |d| d.hover(|s| s.opacity(0.85)))
-                    .when(loading, |d| d.opacity(0.6))
-                    .child(if loading { "Enviando…" } else { "Enviar" })
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                    .when(!loading || streaming, |d| d.hover(|s| s.opacity(0.85)))
+                    .when(loading && !streaming, |d| d.opacity(0.6))
+                    .child(if streaming {
+                        "Parar"
+                    } else if loading {
+                        "Enviando…"
+                    } else {
+                        "Enviar"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if matches!(this.response, ResponseState::Streaming(_)) {
+                            this.stop()
+                        } else {
+                            this.send(window, cx)
+                        }
+                    })),
             )
     }
 
@@ -642,6 +788,36 @@ impl RequestView {
                 )
                 .child(div().p_3().text_color(theme::error()).child(msg.clone()))
                 .into_any_element(),
+            ResponseState::Streaming(live) => {
+                let badge = div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(theme::status_color(live.status))
+                    .text_color(white())
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{} {}", live.status, live.reason));
+                let live_chip = div()
+                    .h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .text_sm()
+                    .text_color(theme::brand())
+                    .child(div().size(px(8.)).rounded_full().bg(theme::brand()))
+                    .child(format!("ao vivo · {} eventos", live.events.len()));
+                div()
+                    .v_flex()
+                    .size_full()
+                    .child(header.child(badge).child(live_chip))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(render_events(&live.events, true, cx)),
+                    )
+                    .into_any_element()
+            }
             ResponseState::Done(res) => {
                 let badge = div()
                     .px_2()
@@ -661,7 +837,11 @@ impl RequestView {
                         .text_sm()
                         .child(s)
                 };
-                let content = if self.response_tab == 0 {
+                let sse = !self.events.is_empty() || res.is_sse();
+                let (body_tab, headers_tab) = if sse { (1, 2) } else { (0, 1) };
+                let content = if sse && self.response_tab == 0 {
+                    render_events(&self.events, false, cx)
+                } else if self.response_tab == body_tab {
                     div()
                         .size_full()
                         .child(
@@ -715,11 +895,17 @@ impl RequestView {
                     )
                     .child(
                         TabBar::new("response-tabs")
-                            .selected_index(self.response_tab)
-                            .children([
-                                Tab::new().label("Corpo"),
-                                Tab::new().label(format!("Headers ({})", res.headers.len())),
-                            ])
+                            .selected_index(self.response_tab.min(headers_tab))
+                            .children(
+                                sse.then(|| {
+                                    Tab::new().label(format!("Eventos ({})", self.events.len()))
+                                })
+                                .into_iter()
+                                .chain([
+                                    Tab::new().label("Corpo"),
+                                    Tab::new().label(format!("Headers ({})", res.headers.len())),
+                                ]),
+                            )
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                                 this.response_tab = *ix;
                                 cx.notify();
@@ -763,4 +949,78 @@ pub fn relative_time(now_ms: i64, then_ms: i64) -> String {
             }
         }
     }
+}
+
+/// Lista de eventos SSE: instante de chegada, tipo e dados (JSON formatado).
+fn render_events(events: &[SseEvent], live: bool, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let (muted, border, chip_bg) = (t.muted_foreground, t.border, t.secondary);
+    if events.is_empty() {
+        return div()
+            .p_4()
+            .text_sm()
+            .text_color(muted)
+            .child(if live {
+                "Conectado. Esperando o primeiro evento…"
+            } else {
+                "Nenhum evento."
+            })
+            .into_any_element();
+    }
+    div()
+        .id("sse-events")
+        .size_full()
+        .overflow_y_scroll()
+        .v_flex()
+        .children(events.iter().enumerate().map(|(ix, e)| {
+            let data = serde_json::from_str::<serde_json::Value>(&e.data)
+                .ok()
+                .filter(|v| v.is_object() || v.is_array())
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| e.data.clone());
+            div()
+                .id(("sse", ix))
+                .h_flex()
+                .items_start()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(border.opacity(0.6))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_family("monospace")
+                        .text_color(muted)
+                        .child(if e.at.is_zero() {
+                            format!("#{}", ix + 1)
+                        } else {
+                            format!("+{}", human_duration(e.at))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .rounded_sm()
+                        .bg(if e.event == "message" {
+                            chip_bg
+                        } else {
+                            theme::brand().opacity(0.25)
+                        })
+                        .text_xs()
+                        .child(e.event.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_family("monospace")
+                        .child(data),
+                )
+        }))
+        .into_any_element()
 }
