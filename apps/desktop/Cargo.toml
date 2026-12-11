@@ -14,6 +14,7 @@ serde_json.workspace = true
 caffeine-core.workspace = true
 caffeine-http.workspace = true
 caffeine-import.workspace = true
+caffeine-grpc.workspace = true
 caffeine-store = { workspace = true, features = ["system-vault"] }
 dirs = "6"
 gpui-kit = { version = "0.13", features = ["tree-sitter"] }

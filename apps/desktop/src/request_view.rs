@@ -87,6 +87,16 @@ impl Live {
     }
 }
 
+/// Estado de uma chamada gRPC.
+enum GrpcState {
+    Idle,
+    /// Buscando o schema (reflection ou .proto).
+    Loading,
+    Calling,
+    Done(Box<caffeine_grpc::Outcome>),
+    Failed(String),
+}
+
 /// Estado da conexão WebSocket.
 enum Conn {
     Idle,
@@ -152,6 +162,12 @@ pub struct RequestView {
     log: Vec<LogEntry>,
     /// Variáveis da última conexão, para resolver `{{ }}` nas mensagens.
     scope: Option<Scope>,
+    grpc_methods: Entity<SelectState<SearchableVec<String>>>,
+    grpc_schema: Option<std::sync::Arc<caffeine_grpc::Schema>>,
+    grpc_infos: Vec<caffeine_grpc::MethodInfo>,
+    grpc_state: GrpcState,
+    /// O próximo envio só recarrega o schema, sem chamar o método.
+    grpc_load_only: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -194,6 +210,16 @@ impl RequestView {
                 .line_number(true)
                 .placeholder("Mensagem (texto ou JSON)")
                 .default_value(message_text)
+        });
+        let saved_method = req
+            .grpc
+            .as_ref()
+            .map(|g| g.method.clone())
+            .filter(|m| !m.is_empty());
+        let grpc_methods = cx.new(|cx| {
+            let items: Vec<String> = saved_method.iter().cloned().collect();
+            let selected = saved_method.as_ref().map(|_| IndexPath::new(0));
+            SelectState::new(SearchableVec::new(items), selected, window, cx).searchable(true)
         });
         let response_body = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -259,6 +285,15 @@ impl RequestView {
                     _ => {}
                 },
             ),
+            cx.subscribe_in(
+                &grpc_methods,
+                window,
+                |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(method)) = ev {
+                        this.choose_grpc_method(method.clone(), window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&query, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
             cx.subscribe(&headers, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
         ];
@@ -290,6 +325,11 @@ impl RequestView {
             conn_head: None,
             log: Vec::new(),
             scope: None,
+            grpc_methods,
+            grpc_schema: None,
+            grpc_infos: Vec::new(),
+            grpc_state: GrpcState::Idle,
+            grpc_load_only: false,
             _subs: subs,
         };
         this.sync_path_params(&req.path_params, window, cx);
@@ -413,7 +453,9 @@ impl RequestView {
 
     /// Conectando, conectado ou esperando resposta: o botão principal não envia de novo.
     fn busy(&self) -> bool {
-        self.response.busy() || matches!(self.conn, Conn::Connecting | Conn::Open(_))
+        self.response.busy()
+            || matches!(self.conn, Conn::Connecting | Conn::Open(_))
+            || matches!(self.grpc_state, GrpcState::Loading | GrpcState::Calling)
     }
 
     pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -603,16 +645,205 @@ impl RequestView {
 
     fn call_grpc(
         &mut self,
-        _r: caffeine_core::ResolvedRequest,
-        _window: &mut Window,
+        r: caffeine_core::ResolvedRequest,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.log.push(LogEntry::new(
-            Dir::Error,
-            "gRPC ainda não",
-            Default::default(),
-        ));
+        let load_only = std::mem::take(&mut self.grpc_load_only);
+        let method = self
+            .grpc
+            .as_ref()
+            .map(|g| g.method.clone())
+            .unwrap_or_default();
+        let proto = self.grpc.as_ref().and_then(|g| g.proto.clone());
+        let raw = self.message.read(cx).value().to_string();
+        let json = match &self.scope {
+            Some(scope) => caffeine_core::interpolate(&raw, scope),
+            None => Ok(raw),
+        };
+        let json = match json {
+            Ok(j) => j,
+            Err(e) => {
+                self.grpc_state = GrpcState::Failed(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let cached = self.grpc_schema.clone().filter(|_| !load_only);
+        self.grpc_state = if cached.is_some() {
+            GrpcState::Calling
+        } else {
+            GrpcState::Loading
+        };
+        self.log.clear();
+        self.response_tab = 0;
         cx.notify();
+
+        let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel();
+        let (target, metadata) = (r.url, r.headers);
+        let rx = runtime::spawn(async move {
+            use caffeine_grpc::Schema;
+            let schema = match cached {
+                Some(s) => s,
+                None => std::sync::Arc::new(match proto {
+                    Some(p) => Schema::from_proto_file(std::path::Path::new(&p))?,
+                    None => Schema::from_reflection(&target, &metadata).await?,
+                }),
+            };
+            let known = schema.methods().iter().any(|m| m.full_name == method);
+            if load_only || !known {
+                return Ok((schema, Ok(None)));
+            }
+            // O schema fica mesmo se a chamada falhar.
+            let out = caffeine_grpc::call(&target, &schema, &method, &json, &metadata, mtx)
+                .await
+                .map(Some);
+            Ok::<_, caffeine_grpc::GrpcError>((schema, out))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(m) = mrx.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    this.log.push(LogEntry::new(Dir::Received, m.json, m.at));
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok((schema, outcome))) => {
+                        let fresh = this.grpc_schema.is_none()
+                            || !std::sync::Arc::ptr_eq(this.grpc_schema.as_ref().unwrap(), &schema);
+                        this.grpc_schema = Some(schema.clone());
+                        if fresh {
+                            this.set_grpc_methods(schema.methods(), window, cx);
+                        }
+                        match outcome {
+                            Err(e) => this.grpc_state = GrpcState::Failed(e.to_string()),
+                            Ok(Some(out)) => {
+                                if !out.ok() {
+                                    let at = out.elapsed;
+                                    let text = if out.message.is_empty() {
+                                        out.code_name.clone()
+                                    } else {
+                                        format!("{}: {}", out.code_name, out.message)
+                                    };
+                                    this.log.push(LogEntry::new(Dir::Error, text, at));
+                                }
+                                this.grpc_state = GrpcState::Done(Box::new(out));
+                            }
+                            Ok(None) => {
+                                let n = this.grpc_infos.len();
+                                this.log.push(LogEntry::new(
+                                    Dir::Info,
+                                    format!(
+                                        "{n} {} encontrados. Escolha um e clique em Chamar.",
+                                        if n == 1 { "método" } else { "métodos" }
+                                    ),
+                                    Default::default(),
+                                ));
+                                this.grpc_state = GrpcState::Idle;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => this.grpc_state = GrpcState::Failed(e.to_string()),
+                    Err(_) => this.grpc_state = GrpcState::Failed("chamada cancelada".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Troca a lista de métodos. Sem método escolhido, já escolhe o primeiro.
+    fn set_grpc_methods(
+        &mut self,
+        infos: Vec<caffeine_grpc::MethodInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names: Vec<String> = infos.iter().map(|m| m.full_name.clone()).collect();
+        self.grpc_infos = infos;
+        let current = self
+            .grpc
+            .as_ref()
+            .map(|g| g.method.clone())
+            .unwrap_or_default();
+        let pick = names
+            .iter()
+            .position(|n| *n == current)
+            .or((!names.is_empty()).then_some(0));
+        let first = pick.map(|ix| names[ix].clone());
+        self.grpc_methods.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(names), window, cx);
+            s.set_selected_index(pick.map(IndexPath::new), window, cx);
+        });
+        if let Some(m) = first
+            && m != current
+        {
+            self.choose_grpc_method(m, window, cx);
+        }
+    }
+
+    fn choose_grpc_method(&mut self, method: String, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.grpc.get_or_insert_with(Default::default);
+        if cfg.method == method {
+            return;
+        }
+        cfg.method = method.clone();
+        // Mensagem vazia ou "{}": preenche com o modelo do tipo de entrada.
+        let current = self.message.read(cx).value().trim().to_string();
+        if (current.is_empty() || current == "{}")
+            && let Some(t) = self
+                .grpc_schema
+                .as_ref()
+                .and_then(|s| s.template(&method).ok())
+        {
+            self.message.update(cx, |m, cx| m.set_value(t, window, cx));
+        }
+        cx.emit(RequestChanged);
+        cx.notify();
+    }
+
+    /// Troca a fonte do schema e recarrega os métodos.
+    fn set_grpc_source(&mut self, proto: Option<String>, cx: &mut Context<Self>) {
+        self.grpc.get_or_insert_with(Default::default).proto = proto;
+        self.grpc_schema = None;
+        self.grpc_load_only = true;
+        cx.emit(RequestChanged);
+        cx.emit(SendRequested);
+        cx.notify();
+    }
+
+    fn pick_proto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Usar este .proto".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.first() {
+                        this.set_grpc_source(Some(p.display().to_string()), cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                _ => {
+                    this.grpc_state =
+                        GrpcState::Failed("O seletor de arquivos do sistema não abriu.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_ws_event(&mut self, ev: WsEvent) {
@@ -798,13 +1029,18 @@ impl RequestView {
     /// Barra única: método, URL e Enviar numa faixa contínua, sem caixas separadas.
     fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (tag, color) = theme::request_tag(self.protocol, self.method(cx));
-        let loading = self.response.busy() || matches!(self.conn, Conn::Connecting);
+        let loading = self.response.busy()
+            || matches!(self.conn, Conn::Connecting)
+            || matches!(self.grpc_state, GrpcState::Loading | GrpcState::Calling);
         // "Parar" vale para SSE e para fechar o WebSocket.
         let streaming = matches!(self.response, ResponseState::Streaming(_))
             || matches!(self.conn, Conn::Open(_));
         let (go, going, stop) = match self.protocol {
             Protocol::Http => ("Enviar", "Enviando…", "Parar"),
             Protocol::WebSocket => ("Conectar", "Conectando…", "Desconectar"),
+            Protocol::Grpc if matches!(self.grpc_state, GrpcState::Loading) => {
+                ("Chamar", "Buscando…", "Parar")
+            }
             Protocol::Grpc => ("Chamar", "Chamando…", "Parar"),
         };
         let http = self.protocol.is_http();
@@ -959,27 +1195,28 @@ impl RequestView {
                 .child(self.auth.clone())
                 .into_any_element(),
         };
+        // gRPC não tem query: as abas pulam "Params", e headers viram metadata.
+        let grpc = self.protocol == Protocol::Grpc;
+        let ids: &'static [usize] = if grpc { &[0, 2, 3] } else { &[0, 1, 2, 3] };
+        let label = |id: usize| match id {
+            0 if !self.protocol.is_http() => "Mensagem".to_string(),
+            0 if body_label.is_some() => "Body ●".to_string(),
+            0 => "Body".to_string(),
+            1 => count("Params", q + self.path_params.len()),
+            2 => count(if grpc { "Metadata" } else { "Headers" }, h),
+            _ => if own_auth { "Auth ●" } else { "Auth" }.to_string(),
+        };
         div()
             .v_flex()
             .size_full()
             .child(self.render_url_bar(cx))
+            .when(grpc, |d| d.child(self.render_grpc_bar(cx)))
             .child(
                 TabBar::new("request-tabs")
-                    .selected_index(self.request_tab)
-                    .children([
-                        Tab::new().label(if !self.protocol.is_http() {
-                            "Mensagem"
-                        } else if body_label.is_some() {
-                            "Body ●"
-                        } else {
-                            "Body"
-                        }),
-                        Tab::new().label(count("Params", q + self.path_params.len())),
-                        Tab::new().label(count("Headers", h)),
-                        Tab::new().label(if own_auth { "Auth ●" } else { "Auth" }),
-                    ])
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.request_tab = *ix;
+                    .selected_index(ids.iter().position(|i| *i == self.request_tab).unwrap_or(0))
+                    .children(ids.iter().map(|id| Tab::new().label(label(*id))))
+                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                        this.request_tab = ids[*ix];
                         cx.notify();
                     })),
             )
@@ -1036,6 +1273,191 @@ impl RequestView {
                             .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// Faixa do gRPC: método escolhido, tipo de chamada e de onde vem o schema.
+    fn render_grpc_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (muted, border, secondary) = (t.muted_foreground, t.border, t.secondary);
+        let method = self
+            .grpc
+            .as_ref()
+            .map(|g| g.method.clone())
+            .unwrap_or_default();
+        let kind = self
+            .grpc_infos
+            .iter()
+            .find(|m| m.full_name == method)
+            .map(|m| m.kind());
+        let proto = self.grpc.as_ref().and_then(|g| g.proto.clone());
+        let source = match &proto {
+            Some(p) => std::path::Path::new(p)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone()),
+            None => "reflection do servidor".into(),
+        };
+        div()
+            .h_flex()
+            .h(px(44.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div().flex_1().min_w_0().h_flex().child(
+                    Select::new(&self.grpc_methods)
+                        .id("grpc-method")
+                        .small()
+                        .placeholder("Clique em Chamar para buscar os métodos")
+                        .search_placeholder("Buscar método")
+                        .menu_width(px(420.))
+                        .w_full(),
+                ),
+            )
+            .children(kind.map(|k| {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .rounded_sm()
+                    .bg(secondary)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(k)
+            }))
+            .child(
+                Button::new("grpc-source")
+                    .ghost()
+                    .small()
+                    .label(source)
+                    .text_color(muted)
+                    .tooltip("De onde vêm os serviços e tipos")
+                    .dropdown_menu({
+                        let view = cx.entity().downgrade();
+                        let has_proto = proto.is_some();
+                        move |menu, _, _| {
+                            let (a, b, c) = (view.clone(), view.clone(), view.clone());
+                            menu.item(PopupMenuItem::new("Usar arquivo .proto…").on_click(
+                                move |_, window, cx| {
+                                    let _ = a.update(cx, |this, cx| this.pick_proto(window, cx));
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Usar reflection do servidor")
+                                    .checked(!has_proto)
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            b.update(cx, |this, cx| this.set_grpc_source(None, cx));
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Recarregar métodos").on_click(
+                                    move |_, _, cx| {
+                                        let _ = c.update(cx, |this, cx| {
+                                            let proto =
+                                                this.grpc.as_ref().and_then(|g| g.proto.clone());
+                                            this.set_grpc_source(proto, cx)
+                                        });
+                                    },
+                                ),
+                            )
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_grpc_response(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (muted, border, secondary) = (t.muted_foreground, t.border, t.secondary);
+        let chip = |label: String, bg: Hsla| {
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(bg)
+                .text_color(white())
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
+        };
+        let stat = |s: String| div().text_sm().text_color(muted).child(s);
+        let count = LogEntry::count_messages(&self.log);
+        let mut header = div()
+            .h_flex()
+            .h(px(48.))
+            .flex_shrink_0()
+            .bg(secondary)
+            .px_3()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(border);
+        let (headers, trailers) = match &self.grpc_state {
+            GrpcState::Done(out) => (out.headers.clone(), out.trailers.clone()),
+            _ => (vec![], vec![]),
+        };
+        header = match &self.grpc_state {
+            GrpcState::Idle => header.child(stat("Pronto para chamar".into())),
+            GrpcState::Loading => header.child(stat("Buscando métodos…".into())),
+            GrpcState::Calling => header.child(stat(format!("Chamando… {count} recebidas"))),
+            GrpcState::Failed(_) => header.child(chip("Erro".into(), theme::error())),
+            GrpcState::Done(out) => header
+                .child(chip(
+                    format!("{} {}", out.code, out.code_name),
+                    if out.ok() {
+                        theme::connected()
+                    } else {
+                        theme::error()
+                    },
+                ))
+                .child(stat(human_duration(out.elapsed)))
+                .child(stat(match out.messages {
+                    1 => "1 mensagem".into(),
+                    n => format!("{n} mensagens"),
+                })),
+        };
+        if let GrpcState::Failed(msg) = &self.grpc_state {
+            return div()
+                .v_flex()
+                .size_full()
+                .child(header)
+                .child(
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme::error())
+                        .child(msg.clone()),
+                )
+                .into_any_element();
+        }
+        let content = match self.response_tab {
+            0 => render_log(&self.log, "Escolha o método e clique em Chamar", cx),
+            1 => render_headers(&headers, cx),
+            _ => render_headers(&trailers, cx),
+        };
+        div()
+            .v_flex()
+            .size_full()
+            .child(header)
+            .child(
+                TabBar::new("grpc-tabs")
+                    .selected_index(self.response_tab.min(2))
+                    .children([
+                        Tab::new().label(format!("Mensagens ({count})")),
+                        Tab::new().label(format!("Headers ({})", headers.len())),
+                        Tab::new().label(format!("Trailers ({})", trailers.len())),
+                    ])
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.response_tab = *ix;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
     }
 
@@ -1127,8 +1549,10 @@ impl RequestView {
     }
 
     fn render_response(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.protocol == Protocol::WebSocket {
-            return self.render_connection(cx);
+        match self.protocol {
+            Protocol::WebSocket => return self.render_connection(cx),
+            Protocol::Grpc => return self.render_grpc_response(cx),
+            Protocol::Http => {}
         }
         self.render_http_response(cx).into_any_element()
     }

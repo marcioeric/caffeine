@@ -1,0 +1,28 @@
+// Serviço de exemplo do Caffeine, usado nos testes e no servidor demo
+// (`cargo run -p caffeine-grpc --example servidor_demo`).
+syntax = "proto3";
+
+package cafe.v1;
+
+service Cafeteria {
+  // Faz um pedido e devolve o resumo.
+  rpc Pedir(PedidoRequest) returns (PedidoReply);
+  // Acompanha o preparo: uma etapa por mensagem.
+  rpc Acompanhar(PedidoRequest) returns (stream Etapa);
+}
+
+message PedidoRequest {
+  string bebida = 1;
+  int32 quantidade = 2;
+}
+
+message PedidoReply {
+  string id = 1;
+  string mensagem = 2;
+  double total = 3;
+}
+
+message Etapa {
+  string status = 1;
+  int32 progresso = 2;
+}
