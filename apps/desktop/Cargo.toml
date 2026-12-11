@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 caffeine-core.workspace = true
 caffeine-http.workspace = true
+caffeine-import.workspace = true
 caffeine-store = { workspace = true, features = ["system-vault"] }
 dirs = "6"
 gpui-kit = { version = "0.13", features = ["tree-sitter"] }

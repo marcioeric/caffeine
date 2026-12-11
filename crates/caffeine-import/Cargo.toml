@@ -1,11 +1,16 @@
 [package]
 name = "caffeine-import"
-description = "Ainda vazio: chega num marco futuro"
+description = "Importa coleções do Insomnia (v4 e v5), do Postman (v2.1) e comandos cURL"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+caffeine-core.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+thiserror.workspace = true
+ulid.workspace = true
 
 [lints]
 workspace = true

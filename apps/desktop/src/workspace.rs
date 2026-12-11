@@ -13,6 +13,7 @@ use caffeine_store::{LocalState, NewEntry, Store, VaultKind, WorkspaceData};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt, WindowExt};
@@ -21,8 +22,9 @@ use gpui_kit::*;
 
 use crate::env_editor::{EnvEditor, EnvironmentsChanged};
 use crate::folder_view::{FolderChanged, FolderView};
+use crate::import_panel::{ImportPanel, ImportRequested};
 use crate::request_view::{
-    HistoryAction, RequestChanged, RequestView, ResponseReceived, SendRequested, now_ms,
+    CurlPasted, HistoryAction, RequestChanged, RequestView, ResponseReceived, SendRequested, now_ms,
 };
 use crate::theme;
 
@@ -277,6 +279,22 @@ impl Workspace {
                 }
             },
         ));
+        self._subs.push(cx.subscribe_in(
+            &view,
+            window,
+            move |this, view, ev: &CurlPasted, window, cx| {
+                let old = view.read(cx).to_request(cx);
+                let mut req = (*ev.0).clone();
+                req.id = old.id;
+                req.parent = old.parent;
+                req.order = old.order;
+                if old.name != "Nova request" {
+                    req.name = old.name;
+                }
+                this.replace_request(req, window, cx);
+                window.push_notification(Notification::success("cURL convertido em request."), cx);
+            },
+        ));
         // Ao abrir, a request mostra a última resposta recebida.
         self.refresh_history(&view, cx);
         let latest = self
@@ -290,6 +308,130 @@ impl Workspace {
         }
         self.requests.push(view.clone());
         view
+    }
+
+    /// Troca a request inteira (cURL colado): salva e recria a tela dela.
+    fn replace_request(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        self.requests.retain(|v| v.read(cx).id != req.id);
+        self.dirty.remove(&req.id);
+        self.report(self.store.save_request(&req));
+        self.add_view(&req, window, cx);
+        self.selected = Some(Item::Request(req.id));
+        cx.notify();
+    }
+
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = cx.new(|cx| ImportPanel::new(window, cx));
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            |this, panel, ev: &ImportRequested, window, cx| match caffeine_import::import(&ev.0) {
+                Ok(imported) => {
+                    window.close_dialog(cx);
+                    this.apply_import(imported, window, cx);
+                }
+                Err(e) => panel.update(cx, |p, cx| p.set_error(Some(e.to_string()), cx)),
+            },
+        );
+        self._subs.push(sub);
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                let text = panel.read(cx).text_handle();
+                text.focus_handle(cx).focus(window, cx);
+            }
+            dialog.title("Importar").w(px(720.)).child(panel.clone())
+        });
+    }
+
+    /// Coloca o que foi importado no workspace. Coleções entram numa pasta nova
+    /// na raiz, com as variáveis da coleção; um cURL vira uma request na pasta atual.
+    fn apply_import(
+        &mut self,
+        imported: caffeine_import::Imported,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = imported.source;
+        if source == caffeine_import::Source::Curl {
+            let parent = self.target_folder(cx);
+            for mut req in imported.requests {
+                req.parent = parent;
+                req.order = Id::new().to_string();
+                self.report(self.store.save_request(&req));
+                self.add_view(&req, window, cx);
+                self.selected = Some(Item::Request(req.id));
+            }
+            if let Some(p) = parent {
+                self.expanded.insert(p);
+            }
+            window.push_notification(
+                Notification::success("Request criada a partir do cURL."),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let root = Folder {
+            id: Id::new(),
+            parent: None,
+            order: Id::new().to_string(),
+            name: imported
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Importado do {}", source.label())),
+            headers: vec![],
+            auth: Auth::Inherit,
+            variables: imported.variables.clone(),
+        };
+        self.report(self.store.save_folder(&root));
+        self.expanded.insert(root.id);
+        self.folders.push(root.clone());
+        for mut f in imported.folders {
+            if f.parent.is_none() {
+                f.parent = Some(root.id);
+            }
+            self.report(self.store.save_folder(&f));
+            self.folders.push(f);
+        }
+        let count = imported.requests.len();
+        for mut r in imported.requests {
+            if r.parent.is_none() {
+                r.parent = Some(root.id);
+            }
+            self.report(self.store.save_request(&r));
+            self.add_view(&r, window, cx);
+        }
+        let mut new_envs = 0;
+        for mut env in imported.environments {
+            if self.environments.iter().any(|e| e.name == env.name) {
+                env.name = format!("{} ({})", env.name, root.name);
+            }
+            self.report(self.store.save_environment(&env));
+            self.environments.push(env);
+            new_envs += 1;
+        }
+        if new_envs > 0 {
+            self.refresh_env_select(window, cx);
+        }
+        self.selected = Some(Item::Folder(root.id));
+
+        let mut msg = format!(
+            "{}: {} requests em \"{}\"",
+            source.label(),
+            count,
+            root.name
+        );
+        if new_envs > 0 {
+            msg.push_str(&format!(", {new_envs} ambiente(s)"));
+        }
+        msg.push('.');
+        window.push_notification(Notification::success(msg), cx);
+        for w in imported.warnings {
+            window.push_notification(Notification::warning(w), cx);
+        }
+        cx.notify();
     }
 
     fn refresh_history(&mut self, view: &Entity<RequestView>, cx: &mut Context<Self>) {
@@ -767,6 +909,7 @@ impl Workspace {
             .id(SharedString::from(format!("req-{id}")))
             .h_flex()
             .h(px(30.))
+            .flex_shrink_0()
             .pl(px(12. + depth as f32 * 14.))
             .pr_3()
             .gap_2()
@@ -784,7 +927,7 @@ impl Workspace {
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::method_color(method))
-                    .child(method.as_str()),
+                    .child(theme::method_short(method)),
             )
             .child(div().flex_1().truncate().text_color(fg).child(name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -823,6 +966,7 @@ impl Workspace {
             .id(SharedString::from(format!("folder-{id}")))
             .h_flex()
             .h(px(30.))
+            .flex_shrink_0()
             .pl(px(12. + depth as f32 * 14.))
             .pr_3()
             .gap_2()
@@ -991,7 +1135,7 @@ impl Workspace {
                     .child(div().flex_1().child(Input::new(&self.filter).small()))
                     .child(Button::new("new-item").small().label("+").dropdown_menu(
                         move |menu, _, _| {
-                            let (a, b) = (ws.clone(), ws.clone());
+                            let (a, b, c) = (ws.clone(), ws.clone(), ws.clone());
                             menu.item(PopupMenuItem::new("Nova request").on_click(
                                 move |_, window, cx| {
                                     let _ = a.update(cx, |this, cx| {
@@ -1000,12 +1144,16 @@ impl Workspace {
                                     });
                                 },
                             ))
+                            .item(PopupMenuItem::new("Nova pasta").on_click(move |_, _, cx| {
+                                let _ = b.update(cx, |this, cx| {
+                                    let parent = this.target_folder(cx);
+                                    this.new_folder(parent, cx)
+                                });
+                            }))
+                            .separator()
                             .item(
-                                PopupMenuItem::new("Nova pasta").on_click(move |_, _, cx| {
-                                    let _ = b.update(cx, |this, cx| {
-                                        let parent = this.target_folder(cx);
-                                        this.new_folder(parent, cx)
-                                    });
+                                PopupMenuItem::new("Importar…").on_click(move |_, window, cx| {
+                                    let _ = c.update(cx, |this, cx| this.open_import(window, cx));
                                 }),
                             )
                         },

@@ -20,6 +20,7 @@ rust-version = "1.95"
 caffeine-core = { path = "crates/caffeine-core" }
 caffeine-http = { path = "crates/caffeine-http" }
 caffeine-store = { path = "crates/caffeine-store" }
+caffeine-import = { path = "crates/caffeine-import" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

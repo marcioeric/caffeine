@@ -2,7 +2,7 @@
 
 Cliente HTTP desktop nativo, escrito em Rust, no estilo do Insomnia: local-first, com sincronização entre dispositivos por um servidor próprio.
 
-> Status: M2 concluído. Envia requests HTTP, organiza em pastas (com variáveis, headers e auth herdados, e arrastar e soltar), tem ambientes com variáveis (`{{ nome }}`) e segredos no cofre do sistema, parâmetros de path (`:id`), histórico de respostas, e salva tudo sozinho em disco.
+> Status: M3 concluído. Além do M2 (pastas, ambientes, segredos no cofre, histórico), importa coleções do Insomnia (v4 e v5) e do Postman (v2.0/v2.1), e transforma um cURL colado na barra de URL em request.
 
 ## Estrutura
 

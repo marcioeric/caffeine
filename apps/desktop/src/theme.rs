@@ -60,3 +60,13 @@ pub fn apply_overrides(cx: &mut gpui_kit::App) {
     t.button_primary_active = active.into();
     t.button_primary_foreground = on_brand.into();
 }
+
+/// Rótulo curto do método na árvore ("DEL", "OPT"), para caber na coluna.
+pub fn method_short(m: caffeine_core::Method) -> &'static str {
+    match m {
+        caffeine_core::Method::Delete => "DEL",
+        caffeine_core::Method::Options => "OPT",
+        caffeine_core::Method::Patch => "PATCH",
+        other => other.as_str(),
+    }
+}

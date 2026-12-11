@@ -1,10 +1,13 @@
 //! Uma request aberta: barra de URL, abas da request e painel de resposta.
 
-use caffeine_core::{Auth, Body, KeyValue, Method, Request, Scope};
+use caffeine_core::{Auth, KeyValue, Method, Request, Scope};
 use caffeine_http::{Client, HttpError, Response, Settings, human_duration, human_size};
 use caffeine_store::HistorySummary;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+
+use crate::auth_editor::{AuthChanged, AuthEditor};
+use crate::body_editor::{BodyChanged, BodyEditor};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
@@ -46,6 +49,9 @@ pub struct ResponseReceived {
     pub response: Box<Response>,
 }
 
+/// Colaram um comando cURL na URL: o workspace troca a request pela convertida.
+pub struct CurlPasted(pub Box<Request>);
+
 /// Pedido do menu de histórico.
 pub enum HistoryAction {
     Open(i64),
@@ -59,13 +65,15 @@ pub struct RequestView {
     name: SharedString,
     method: Entity<SelectState<SearchableVec<&'static str>>>,
     url: Entity<InputState>,
-    body: Entity<EditorState>,
+    body: Entity<BodyEditor>,
     /// Um campo por `:nome` encontrado no path da URL, na ordem da URL.
     path_params: Vec<(String, Entity<InputState>)>,
     query: Entity<KvEditor>,
     headers: Entity<KvEditor>,
-    bearer: Entity<InputState>,
+    auth: Entity<AuthEditor>,
     request_tab: usize,
+    /// Tamanho da URL na última mudança, para reconhecer uma colagem.
+    url_len: usize,
     response_tab: usize,
     response: ResponseState,
     response_body: Entity<EditorState>,
@@ -80,6 +88,7 @@ impl EventEmitter<RequestChanged> for RequestView {}
 impl EventEmitter<SendRequested> for RequestView {}
 impl EventEmitter<ResponseReceived> for RequestView {}
 impl EventEmitter<HistoryAction> for RequestView {}
+impl EventEmitter<CurlPasted> for RequestView {}
 
 impl RequestView {
     pub fn new(req: &Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -100,29 +109,10 @@ impl RequestView {
                 .placeholder("https://api.exemplo.com/recurso")
                 .default_value(req.url.clone())
         });
-        let body_text = match &req.body {
-            Body::Json { text } | Body::Raw { text, .. } => text.clone(),
-            _ => String::new(),
-        };
-        let body = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("json")
-                .line_number(true)
-                .placeholder("Corpo da request (JSON)")
-                .default_value(body_text)
-        });
+        let body = cx.new(|cx| BodyEditor::new(&req.body, window, cx));
         let query = cx.new(|cx| KvEditor::new(&req.query, "nome", "valor", window, cx));
         let headers = cx.new(|cx| KvEditor::new(&req.headers, "Header", "valor", window, cx));
-        let token = match &req.auth {
-            Auth::Bearer { token } => token.clone(),
-            _ => String::new(),
-        };
-        let bearer = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("token")
-                .default_value(token)
-                .masked(false)
-        });
+        let auth = cx.new(|cx| AuthEditor::new(&req.auth, window, cx));
         let response_body = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("json")
@@ -139,8 +129,20 @@ impl RequestView {
                 &url,
                 window,
                 |this, _, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::PressEnter { .. } => this.send(window, cx),
+                    InputEvent::PressEnter { .. } => {
+                        if !this.try_curl(cx) {
+                            this.send(window, cx)
+                        }
+                    }
                     InputEvent::Change => {
+                        // Colou um cURL (o texto cresceu de uma vez): converte na hora.
+                        // Digitando letra por letra, só converte no Enter.
+                        let len = this.url.read(cx).value().len();
+                        let pasted = len > this.url_len + 1;
+                        this.url_len = len;
+                        if pasted && this.try_curl(cx) {
+                            return;
+                        }
                         this.sync_path_params(&[], window, cx);
                         cx.emit(RequestChanged);
                         cx.notify();
@@ -148,8 +150,14 @@ impl RequestView {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&body, window, Self::on_input_changed),
-            cx.subscribe_in(&bearer, window, Self::on_input_changed),
+            cx.subscribe(&body, |_, _, _: &BodyChanged, cx| {
+                cx.emit(RequestChanged);
+                cx.notify();
+            }),
+            cx.subscribe(&auth, |_, _, _: &AuthChanged, cx| {
+                cx.emit(RequestChanged);
+                cx.notify();
+            }),
             cx.subscribe(&query, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
             cx.subscribe(&headers, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
         ];
@@ -165,8 +173,9 @@ impl RequestView {
             path_params: Vec::new(),
             query,
             headers,
-            bearer,
+            auth,
             request_tab: 0,
+            url_len: req.url.len(),
             response_tab: 0,
             response: ResponseState::Empty,
             response_body,
@@ -222,6 +231,22 @@ impl RequestView {
             .unwrap_or(Method::Get)
     }
 
+    /// Se a URL é um comando cURL, pede ao workspace para trocar a request.
+    fn try_curl(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = self.url.read(cx).value().to_string();
+        if !caffeine_import::looks_like_curl(&text) {
+            return false;
+        }
+        match caffeine_import::parse_curl(&text) {
+            Ok(req) => cx.emit(CurlPasted(Box::new(req))),
+            Err(e) => {
+                self.response = ResponseState::Failed(e.to_string());
+                cx.notify();
+            }
+        }
+        true
+    }
+
     fn on_input_changed<E>(
         &mut self,
         _: &Entity<E>,
@@ -242,8 +267,6 @@ impl RequestView {
 
     /// Lê a tela e monta a request do modelo.
     pub fn to_request(&self, cx: &App) -> Request {
-        let body_text = self.body.read(cx).value().to_string();
-        let token = self.bearer.read(cx).value().to_string();
         Request {
             id: self.id,
             parent: self.parent,
@@ -262,17 +285,8 @@ impl RequestView {
                 .collect(),
             query: self.query.read(cx).items(cx),
             headers: self.headers.read(cx).items(cx),
-            body: if body_text.trim().is_empty() {
-                Body::None
-            } else {
-                Body::Json { text: body_text }
-            },
-            // Sem token próprio, a request herda a autenticação da pasta.
-            auth: if token.trim().is_empty() {
-                Auth::Inherit
-            } else {
-                Auth::Bearer { token }
-            },
+            body: self.body.read(cx).body(cx),
+            auth: self.auth.read(cx).auth(cx),
         }
     }
 
@@ -481,6 +495,8 @@ impl RequestView {
     fn render_request_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let q = self.query.read(cx).active_count(cx);
         let h = self.headers.read(cx).active_count(cx);
+        let body_label = self.body.read(cx).label(cx);
+        let own_auth = self.auth.read(cx).is_own(cx);
         let count = |label: &str, n: usize| {
             if n == 0 {
                 label.to_string()
@@ -491,7 +507,7 @@ impl RequestView {
         let content = match self.request_tab {
             0 => div()
                 .size_full()
-                .child(Editor::new(&self.body).h_full().bordered(false))
+                .child(self.body.clone())
                 .into_any_element(),
             1 => {
                 let muted = cx.theme().muted_foreground;
@@ -540,16 +556,8 @@ impl RequestView {
                 .child(self.headers.clone())
                 .into_any_element(),
             _ => div()
-                .v_flex()
-                .p_3()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Bearer token"),
-                )
-                .child(Input::new(&self.bearer))
+                .size_full()
+                .child(self.auth.clone())
                 .into_any_element(),
         };
         div()
@@ -560,10 +568,13 @@ impl RequestView {
                 TabBar::new("request-tabs")
                     .selected_index(self.request_tab)
                     .children([
-                        Tab::new().label("Body"),
+                        Tab::new().label(match body_label {
+                            Some(l) => format!("Body · {l}"),
+                            None => "Body".to_string(),
+                        }),
                         Tab::new().label(count("Params", q + self.path_params.len())),
                         Tab::new().label(count("Headers", h)),
-                        Tab::new().label("Auth"),
+                        Tab::new().label(if own_auth { "Auth ●" } else { "Auth" }),
                     ])
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         this.request_tab = *ix;
