@@ -7,5 +7,5 @@ pub mod resolve;
 pub mod vars;
 
 pub use model::*;
-pub use resolve::{ResolvedBody, ResolvedPart, ResolvedRequest, resolve};
+pub use resolve::{ResolvedBody, ResolvedPart, ResolvedRequest, path_param_names, resolve};
 pub use vars::{Scope, VarError, interpolate};

@@ -77,6 +77,8 @@ pub fn resolve(
     if !url.is_empty() && !url.contains("://") {
         url = format!("http://{url}");
     }
+    let path_values = pairs(&req.path_params)?;
+    url = apply_path_params(&url, &path_values)?;
     let mut query = pairs(&req.query)?;
     let mut headers = pairs(&req.headers)?;
 
@@ -157,6 +159,70 @@ pub fn resolve(
     })
 }
 
+/// Onde começa o path da URL (depois de `esquema://host:porta`).
+fn path_start(url: &str) -> usize {
+    let after_scheme = url.find("://").map(|i| i + 3).unwrap_or(0);
+    url[after_scheme..]
+        .find(['/', '?', '#'])
+        .map(|i| after_scheme + i)
+        .unwrap_or(url.len())
+}
+
+/// Fim do path (antes de `?` ou `#`).
+fn path_end(url: &str, start: usize) -> usize {
+    url[start..]
+        .find(['?', '#'])
+        .map(|i| start + i)
+        .unwrap_or(url.len())
+}
+
+fn is_param_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Nomes dos parâmetros de path na ordem em que aparecem, sem repetir.
+/// `https://api.com:8080/clientes/:uid/pedidos/:pid` → `["uid", "pid"]`.
+pub fn path_param_names(url: &str) -> Vec<String> {
+    let start = path_start(url);
+    let end = path_end(url, start);
+    let mut names: Vec<String> = Vec::new();
+    for segment in url[start..end].split('/') {
+        if let Some(name) = segment.strip_prefix(':')
+            && !name.is_empty()
+            && name.chars().all(is_param_char)
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Troca cada segmento `:nome` do path pelo valor codificado.
+fn apply_path_params(url: &str, values: &[(String, String)]) -> Result<String, VarError> {
+    let start = path_start(url);
+    let end = path_end(url, start);
+    let mut path = Vec::new();
+    for segment in url[start..end].split('/') {
+        match segment.strip_prefix(':') {
+            Some(name) if !name.is_empty() && name.chars().all(is_param_char) => {
+                let (_, v) = values
+                    .iter()
+                    .find(|(k, v)| k == name && !v.is_empty())
+                    .ok_or_else(|| VarError::MissingPathParam(name.to_string()))?;
+                path.push(encode_component(v));
+            }
+            _ => path.push(segment.to_string()),
+        }
+    }
+    Ok(format!(
+        "{}{}{}",
+        &url[..start],
+        path.join("/"),
+        &url[end..]
+    ))
+}
+
 fn encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -213,6 +279,7 @@ mod tests {
             name: "r".into(),
             method: Method::Post,
             url: "{{host}}/users".into(),
+            path_params: vec![],
             query: vec![
                 kv("q", "a b&c"),
                 KeyValue {
@@ -282,6 +349,48 @@ mod tests {
             "Authorization".into(),
             "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==".into()
         )));
+    }
+
+    #[test]
+    fn finds_path_param_names_but_not_ports() {
+        assert_eq!(
+            path_param_names("https://api.com:8080/clientes/:uid/pedidos/:pid?x=:no"),
+            vec!["uid", "pid"]
+        );
+        assert_eq!(path_param_names("url.com.br/clientes/:uid"), vec!["uid"]);
+        assert!(path_param_names("localhost:3000/a").is_empty());
+        assert_eq!(path_param_names("/a/:id/b/:id"), vec!["id"]);
+    }
+
+    #[test]
+    fn replaces_path_params_with_encoded_values() {
+        let mut req = request();
+        req.url = "{{host}}/clientes/:uid/pedidos/:pid".into();
+        req.path_params = vec![kv("uid", "42"), kv("pid", "a b")];
+        let r = resolve(&req, &scope(), &Auth::None).unwrap();
+        assert_eq!(
+            r.url,
+            "http://localhost:3000/clientes/42/pedidos/a%20b?q=a%20b%26c"
+        );
+    }
+
+    #[test]
+    fn path_param_values_can_use_variables() {
+        let mut req = request();
+        req.url = "{{host}}/clientes/:uid".into();
+        req.path_params = vec![kv("uid", "{{env}}")];
+        let r = resolve(&req, &scope(), &Auth::None).unwrap();
+        assert!(r.url.starts_with("http://localhost:3000/clientes/dev"));
+    }
+
+    #[test]
+    fn missing_path_param_is_an_error() {
+        let mut req = request();
+        req.url = "{{host}}/clientes/:uid".into();
+        assert_eq!(
+            resolve(&req, &scope(), &Auth::None),
+            Err(VarError::MissingPathParam("uid".into()))
+        );
     }
 
     #[test]

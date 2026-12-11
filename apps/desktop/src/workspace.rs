@@ -50,6 +50,7 @@ impl Workspace {
             name: format!("Nova request {}", self.requests.len() + 1),
             method: Method::Get,
             url: String::new(),
+            path_params: vec![],
             query: vec![],
             headers: vec![],
             body: Body::None,

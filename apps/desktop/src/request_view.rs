@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, IndexPath, StyledExt};
+use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -39,6 +39,8 @@ pub struct RequestView {
     method: Entity<SelectState<SearchableVec<&'static str>>>,
     url: Entity<InputState>,
     body: Entity<EditorState>,
+    /// Um campo por `:nome` encontrado no path da URL, na ordem da URL.
+    path_params: Vec<(String, Entity<InputState>)>,
     query: Entity<KvEditor>,
     headers: Entity<KvEditor>,
     bearer: Entity<InputState>,
@@ -105,19 +107,27 @@ impl RequestView {
                 cx.emit(RequestChanged);
                 cx.notify();
             }),
-            cx.subscribe_in(&url, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.send(window, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &url,
+                window,
+                |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.send(window, cx),
+                    InputEvent::Change => {
+                        this.sync_path_params(&[], window, cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
         ];
 
-        Self {
+        let mut this = Self {
             id: req.id,
             name: req.name.clone().into(),
             method,
             url,
             body,
+            path_params: Vec::new(),
             query,
             headers,
             bearer,
@@ -126,6 +136,38 @@ impl RequestView {
             response: ResponseState::Empty,
             response_body,
             _subs: subs,
+        };
+        this.sync_path_params(&req.path_params, window, cx);
+        this
+    }
+
+    /// Mantém um campo para cada `:nome` da URL, preservando valores já digitados.
+    fn sync_path_params(
+        &mut self,
+        initial: &[KeyValue],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names = caffeine_core::path_param_names(&self.url.read(cx).value());
+        let mut old = std::mem::take(&mut self.path_params);
+        for name in names {
+            let entry = match old.iter().position(|(n, _)| *n == name) {
+                Some(ix) => old.remove(ix),
+                None => {
+                    let value = initial
+                        .iter()
+                        .find(|kv| kv.key == name)
+                        .map(|kv| kv.value.clone())
+                        .unwrap_or_default();
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("valor")
+                            .default_value(value)
+                    });
+                    (name, input)
+                }
+            };
+            self.path_params.push(entry);
         }
     }
 
@@ -152,6 +194,15 @@ impl RequestView {
             name: self.name.to_string(),
             method: self.method(cx),
             url: self.url.read(cx).value().to_string(),
+            path_params: self
+                .path_params
+                .iter()
+                .map(|(name, input)| KeyValue {
+                    key: name.clone(),
+                    value: input.read(cx).value().to_string(),
+                    enabled: true,
+                })
+                .collect(),
             query: self.query.read(cx).items(cx),
             headers: self.headers.read(cx).items(cx),
             body: if body_text.trim().is_empty() {
@@ -295,10 +346,48 @@ impl RequestView {
                 .size_full()
                 .child(Editor::new(&self.body).h_full().bordered(false))
                 .into_any_element(),
-            1 => div()
-                .size_full()
-                .child(self.query.clone())
-                .into_any_element(),
+            1 => {
+                let muted = cx.theme().muted_foreground;
+                let section = |title: &'static str| {
+                    div()
+                        .px_3()
+                        .pt_3()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(title)
+                };
+                div()
+                    .id("params")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .v_flex()
+                    .when(!self.path_params.is_empty(), |d| {
+                        d.child(section("PATH"))
+                            .child(div().v_flex().gap_1().px_2().children(
+                                self.path_params.iter().map(|(name, input)| {
+                                    div()
+                                        .h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(160.))
+                                                .flex_shrink_0()
+                                                .pl_1()
+                                                .text_sm()
+                                                .font_family("monospace")
+                                                .child(format!(":{name}")),
+                                        )
+                                        .child(div().flex_1().child(Input::new(input).small()))
+                                }),
+                            ))
+                    })
+                    .child(section("QUERY"))
+                    .child(self.query.clone())
+                    .into_any_element()
+            }
             2 => div()
                 .size_full()
                 .child(self.headers.clone())
@@ -325,7 +414,7 @@ impl RequestView {
                     .selected_index(self.request_tab)
                     .children([
                         Tab::new().label("Body"),
-                        Tab::new().label(count("Query", q)),
+                        Tab::new().label(count("Params", q + self.path_params.len())),
                         Tab::new().label(count("Headers", h)),
                         Tab::new().label("Auth"),
                     ])
@@ -488,19 +577,27 @@ pub fn sample_requests() -> Vec<Request> {
         name: name.into(),
         method,
         url: url.into(),
+        path_params: vec![],
         query: vec![],
         headers,
         body,
         auth: Auth::None,
     };
     vec![
-        mk(
-            "Buscar todo",
-            Method::Get,
-            "https://jsonplaceholder.typicode.com/todos/1",
-            Body::None,
-            vec![],
-        ),
+        Request {
+            path_params: vec![KeyValue {
+                key: "id".into(),
+                value: "1".into(),
+                enabled: true,
+            }],
+            ..mk(
+                "Buscar todo",
+                Method::Get,
+                "https://jsonplaceholder.typicode.com/todos/:id",
+                Body::None,
+                vec![],
+            )
+        },
         mk(
             "Criar post",
             Method::Post,

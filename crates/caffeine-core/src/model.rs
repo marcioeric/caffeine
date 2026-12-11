@@ -37,6 +37,9 @@ pub struct Request {
     pub name: String,
     pub method: Method,
     pub url: String,
+    /// Valores dos parâmetros de path (`/clientes/:uid`), por nome.
+    #[serde(default)]
+    pub path_params: Vec<KeyValue>,
     #[serde(default)]
     pub query: Vec<KeyValue>,
     #[serde(default)]

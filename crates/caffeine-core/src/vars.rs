@@ -18,6 +18,8 @@ pub enum VarError {
     Cycle(String),
     #[error("`{{{{` sem `}}}}` correspondente na posição {0}")]
     Unclosed(usize),
+    #[error("parâmetro de path sem valor: :{0}")]
+    MissingPathParam(String),
 }
 
 /// Camadas de variáveis; a primeira camada vence.
