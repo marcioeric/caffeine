@@ -1,0 +1,16 @@
+[package]
+name = "caffeine-desktop"
+description = "App desktop nativo do Caffeine (GPUI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "caffeine"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.13"
+
+[lints]
+workspace = true

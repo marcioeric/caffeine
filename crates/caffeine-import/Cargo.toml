@@ -1,0 +1,11 @@
+[package]
+name = "caffeine-import"
+description = "Ainda vazio: chega num marco futuro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

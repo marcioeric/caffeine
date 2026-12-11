@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/caffeine-core",
+    "crates/caffeine-http",
+    "crates/caffeine-store",
+    "crates/caffeine-import",
+    "crates/caffeine-sync",
+    "crates/caffeine-protocol",
+    "apps/server",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = { version = "1", features = ["serde"] }
+axum = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
