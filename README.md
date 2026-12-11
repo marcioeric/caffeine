@@ -2,7 +2,7 @@
 
 Cliente HTTP desktop nativo, escrito em Rust, no estilo do Insomnia: local-first, com sincronização entre dispositivos por um servidor próprio.
 
-> Status: M0 (fundação). Ainda não envia requests.
+> Status: M1. Já envia requests HTTP (método, URL, query, headers, body JSON, bearer) e mostra status, tempo, tamanho, corpo formatado e headers. Ainda sem salvar em disco (M2).
 
 ## Estrutura
 

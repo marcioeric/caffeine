@@ -1,0 +1,483 @@
+//! Uma request aberta: barra de URL, abas da request e painel de resposta.
+
+use caffeine_core::{Auth, Body, KeyValue, Method, Request, Scope};
+use caffeine_http::{Client, HttpError, Response, Settings, human_duration, human_size};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt};
+use gpui_kit::*;
+
+use crate::kv_editor::KvEditor;
+use crate::runtime;
+use crate::theme;
+
+const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+fn method_from_str(s: &str) -> Method {
+    Method::ALL
+        .into_iter()
+        .find(|m| m.as_str() == s)
+        .unwrap_or(Method::Get)
+}
+
+enum ResponseState {
+    Empty,
+    Loading,
+    Done(Box<Response>),
+    Failed(String),
+}
+
+/// Avisa a barra lateral que nome ou método mudaram.
+pub struct RequestChanged;
+
+pub struct RequestView {
+    pub id: ulid::Ulid,
+    name: SharedString,
+    method: Entity<SelectState<SearchableVec<&'static str>>>,
+    url: Entity<InputState>,
+    body: Entity<EditorState>,
+    query: Entity<KvEditor>,
+    headers: Entity<KvEditor>,
+    bearer: Entity<InputState>,
+    request_tab: usize,
+    response_tab: usize,
+    response: ResponseState,
+    response_body: Entity<EditorState>,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<RequestChanged> for RequestView {}
+
+impl RequestView {
+    pub fn new(req: &Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let method_ix = METHODS
+            .iter()
+            .position(|m| *m == req.method.as_str())
+            .unwrap_or(0);
+        let method = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(METHODS.to_vec()),
+                Some(IndexPath::new(method_ix)),
+                window,
+                cx,
+            )
+        });
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.exemplo.com/recurso")
+                .default_value(req.url.clone())
+        });
+        let body_text = match &req.body {
+            Body::Json { text } | Body::Raw { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        let body = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .placeholder("Corpo da request (JSON)")
+                .default_value(body_text)
+        });
+        let query = cx.new(|cx| KvEditor::new(&req.query, "nome", "valor", window, cx));
+        let headers = cx.new(|cx| KvEditor::new(&req.headers, "Header", "valor", window, cx));
+        let token = match &req.auth {
+            Auth::Bearer { token } => token.clone(),
+            _ => String::new(),
+        };
+        let bearer = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("token")
+                .default_value(token)
+                .masked(false)
+        });
+        let response_body = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .soft_wrap(true)
+        });
+
+        let subs = vec![
+            cx.subscribe_in(&method, window, |_, _, _: &SelectEvent<_>, _, cx| {
+                cx.emit(RequestChanged);
+                cx.notify();
+            }),
+            cx.subscribe_in(&url, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.send(window, cx);
+                }
+            }),
+        ];
+
+        Self {
+            id: req.id,
+            name: req.name.clone().into(),
+            method,
+            url,
+            body,
+            query,
+            headers,
+            bearer,
+            request_tab: 0,
+            response_tab: 0,
+            response: ResponseState::Empty,
+            response_body,
+            _subs: subs,
+        }
+    }
+
+    pub fn name(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    pub fn method(&self, cx: &App) -> Method {
+        self.method
+            .read(cx)
+            .selected_value()
+            .map(|s| method_from_str(s))
+            .unwrap_or(Method::Get)
+    }
+
+    /// Lê a tela e monta a request do modelo.
+    fn to_request(&self, cx: &App) -> Request {
+        let body_text = self.body.read(cx).value().to_string();
+        let token = self.bearer.read(cx).value().to_string();
+        Request {
+            id: self.id,
+            parent: None,
+            order: String::new(),
+            name: self.name.to_string(),
+            method: self.method(cx),
+            url: self.url.read(cx).value().to_string(),
+            query: self.query.read(cx).items(cx),
+            headers: self.headers.read(cx).items(cx),
+            body: if body_text.trim().is_empty() {
+                Body::None
+            } else {
+                Body::Json { text: body_text }
+            },
+            auth: if token.trim().is_empty() {
+                Auth::None
+            } else {
+                Auth::Bearer { token }
+            },
+        }
+    }
+
+    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.response, ResponseState::Loading) {
+            return;
+        }
+        let req = self.to_request(cx);
+        // Ambientes chegam no M2; por enquanto o escopo de variáveis é vazio.
+        let resolved = match caffeine_core::resolve(&req, &Scope::new(), &Auth::None) {
+            Ok(r) => r,
+            Err(e) => {
+                self.response = ResponseState::Failed(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.response = ResponseState::Loading;
+        cx.notify();
+
+        let rx = runtime::spawn(async move {
+            let client = Client::new(&Settings::default())?;
+            client.send(&resolved).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result: Result<Response, HttpError> = rx
+                .await
+                .unwrap_or_else(|_| Err(HttpError::Other("envio cancelado".into())));
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(res) => {
+                        let text = res.pretty_body();
+                        let lang = if res.is_json() { "json" } else { "text" };
+                        this.response_body.update(cx, |state, cx| {
+                            state.set_highlighter(lang, cx);
+                            state.set_value(text, window, cx);
+                        });
+                        this.response = ResponseState::Done(Box::new(res));
+                    }
+                    Err(e) => this.response = ResponseState::Failed(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = theme::method_color(self.method(cx));
+        let loading = matches!(self.response, ResponseState::Loading);
+        div()
+            .h_flex()
+            .h(px(48.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .w(px(112.))
+                    .text_color(color)
+                    .child(Select::new(&self.method).id("method").small()),
+            )
+            .child(div().flex_1().child(Input::new(&self.url)))
+            .child(
+                Button::new("send")
+                    .primary()
+                    .label(if loading { "Enviando…" } else { "Enviar" })
+                    .loading(loading)
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+            )
+    }
+
+    fn render_request_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let q = self.query.read(cx).active_count(cx);
+        let h = self.headers.read(cx).active_count(cx);
+        let count = |label: &str, n: usize| {
+            if n == 0 {
+                label.to_string()
+            } else {
+                format!("{label} ({n})")
+            }
+        };
+        let content = match self.request_tab {
+            0 => div()
+                .size_full()
+                .child(Editor::new(&self.body).h_full().bordered(false))
+                .into_any_element(),
+            1 => div()
+                .size_full()
+                .child(self.query.clone())
+                .into_any_element(),
+            2 => div()
+                .size_full()
+                .child(self.headers.clone())
+                .into_any_element(),
+            _ => div()
+                .v_flex()
+                .p_3()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Bearer token"),
+                )
+                .child(Input::new(&self.bearer))
+                .into_any_element(),
+        };
+        div()
+            .v_flex()
+            .size_full()
+            .child(self.render_url_bar(cx))
+            .child(
+                TabBar::new("request-tabs")
+                    .selected_index(self.request_tab)
+                    .children([
+                        Tab::new().label("Body"),
+                        Tab::new().label(count("Query", q)),
+                        Tab::new().label(count("Headers", h)),
+                        Tab::new().label("Auth"),
+                    ])
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.request_tab = *ix;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(content))
+    }
+
+    fn render_response(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let header = div()
+            .h_flex()
+            .h(px(48.))
+            .px_3()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(border);
+        match &self.response {
+            ResponseState::Empty => div()
+                .v_flex()
+                .size_full()
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .v_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .text_color(muted)
+                        .child(div().text_lg().text_color(theme::brand()).child("☕"))
+                        .child("Envie a request para ver a resposta")
+                        .child(div().text_xs().child("Enter na URL também envia")),
+                )
+                .into_any_element(),
+            ResponseState::Loading => div()
+                .v_flex()
+                .size_full()
+                .child(header.child(div().text_color(muted).child("Aguardando resposta…")))
+                .into_any_element(),
+            ResponseState::Failed(msg) => div()
+                .v_flex()
+                .size_full()
+                .child(
+                    header.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::error())
+                            .text_color(white())
+                            .text_sm()
+                            .child("Erro"),
+                    ),
+                )
+                .child(div().p_3().text_color(theme::error()).child(msg.clone()))
+                .into_any_element(),
+            ResponseState::Done(res) => {
+                let badge = div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(theme::status_color(res.status))
+                    .text_color(white())
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{} {}", res.status, res.reason));
+                let stat = |s: String| {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .text_sm()
+                        .child(s)
+                };
+                let content = if self.response_tab == 0 {
+                    div()
+                        .size_full()
+                        .child(
+                            Editor::new(&self.response_body)
+                                .h_full()
+                                .readonly(true)
+                                .bordered(false),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("response-headers")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p_3()
+                        .v_flex()
+                        .gap_1()
+                        .children(res.headers.iter().map(|(k, v)| {
+                            div()
+                                .h_flex()
+                                .gap_3()
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .w(px(200.))
+                                        .flex_shrink_0()
+                                        .text_color(muted)
+                                        .child(k.clone()),
+                                )
+                                .child(div().flex_1().child(v.clone()))
+                        }))
+                        .into_any_element()
+                };
+                div()
+                    .v_flex()
+                    .size_full()
+                    .child(
+                        header
+                            .child(badge)
+                            .child(stat(human_duration(res.elapsed)))
+                            .child(stat(human_size(res.body.len()))),
+                    )
+                    .child(
+                        TabBar::new("response-tabs")
+                            .selected_index(self.response_tab)
+                            .children([
+                                Tab::new().label("Corpo"),
+                                Tab::new().label(format!("Headers ({})", res.headers.len())),
+                            ])
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.response_tab = *ix;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1().min_h_0().child(content))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+impl Render for RequestView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_resizable("request-response")
+            .child(resizable_panel().child(self.render_request_tabs(cx)))
+            .child(resizable_panel().child(self.render_response(cx)))
+    }
+}
+
+/// Requests de exemplo para a primeira execução.
+pub fn sample_requests() -> Vec<Request> {
+    let mk = |name: &str, method: Method, url: &str, body: Body, headers: Vec<KeyValue>| Request {
+        id: ulid::Ulid::new(),
+        parent: None,
+        order: String::new(),
+        name: name.into(),
+        method,
+        url: url.into(),
+        query: vec![],
+        headers,
+        body,
+        auth: Auth::None,
+    };
+    vec![
+        mk(
+            "Buscar todo",
+            Method::Get,
+            "https://jsonplaceholder.typicode.com/todos/1",
+            Body::None,
+            vec![],
+        ),
+        mk(
+            "Criar post",
+            Method::Post,
+            "https://jsonplaceholder.typicode.com/posts",
+            Body::Json {
+                text:
+                    "{\n  \"title\": \"Olá do Caffeine\",\n  \"body\": \"☕\",\n  \"userId\": 1\n}"
+                        .into(),
+            },
+            vec![KeyValue {
+                key: "Accept".into(),
+                value: "application/json".into(),
+                enabled: true,
+            }],
+        ),
+        mk(
+            "Listar usuários",
+            Method::Get,
+            "https://jsonplaceholder.typicode.com/users",
+            Body::None,
+            vec![],
+        ),
+    ]
+}

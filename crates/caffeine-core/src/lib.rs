@@ -3,7 +3,9 @@
 //! Esta crate não conhece UI, rede nem disco, para poder ser testada sozinha.
 
 pub mod model;
+pub mod resolve;
 pub mod vars;
 
 pub use model::*;
+pub use resolve::{ResolvedBody, ResolvedPart, ResolvedRequest, resolve};
 pub use vars::{Scope, VarError, interpolate};

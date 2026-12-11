@@ -10,7 +10,11 @@ name = "caffeine"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.13"
+caffeine-core.workspace = true
+caffeine-http.workspace = true
+gpui-kit = { version = "0.13", features = ["tree-sitter"] }
+tokio = { workspace = true, features = ["sync"] }
+ulid.workspace = true
 
 [lints]
 workspace = true

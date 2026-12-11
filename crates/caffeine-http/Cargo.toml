@@ -1,11 +1,20 @@
 [package]
 name = "caffeine-http"
-description = "Ainda vazio: chega num marco futuro"
+description = "Execução de requests HTTP do Caffeine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "form", "multipart", "query", "gzip", "brotli", "deflate", "zstd"] }
+caffeine-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
