@@ -1,115 +1,652 @@
-//! Janela principal: barra lateral com as requests e a request selecionada.
+//! Janela principal: árvore de pastas e requests, seletor de ambiente e a
+//! request aberta. Tudo é salvo sozinho no workspace em disco.
 
-use caffeine_core::{Auth, Body, Method, Request};
-use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputState};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use caffeine_core::{
+    Auth, Body, Environment, Folder, Id, KeyValue, Method, Request, Variable, descendant_folders,
+    inherited_auth, scope_for,
+};
+use caffeine_store::{LocalState, Store, WorkspaceData};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme, Sizable, StyledExt};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::request_view::{RequestChanged, RequestView, sample_requests};
+use crate::env_editor::{EnvEditor, EnvironmentsChanged};
+use crate::request_view::{RequestChanged, RequestView, SendRequested};
 use crate::theme;
 
+/// Onde fica o workspace: `CAFFEINE_WORKSPACE` ou a pasta de dados do sistema.
+pub fn default_workspace_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CAFFEINE_WORKSPACE") {
+        return dir.into();
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Caffeine")
+        .join("workspaces")
+        .join("default")
+}
+
+/// Item que um menu ou diálogo está alterando.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Folder(Id),
+    Request(Id),
+}
+
+const NO_ENV: &str = "Sem ambiente";
+
 pub struct Workspace {
+    store: Store,
+    name: String,
+    folders: Vec<Folder>,
+    expanded: HashSet<Id>,
     requests: Vec<Entity<RequestView>>,
-    selected: usize,
+    selected: Option<Item>,
+    environments: Vec<Environment>,
+    active_env: Option<Id>,
+    env_select: Entity<SelectState<SearchableVec<SharedString>>>,
     filter: Entity<InputState>,
+    dirty: HashSet<Id>,
+    save_task: Option<Task<()>>,
+    error: Option<String>,
     _subs: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let dir = default_workspace_dir();
+        let (store, data) = match Store::open_or_create(&dir, "Meu workspace") {
+            Ok((store, data)) => (store, data),
+            Err(e) => panic!(
+                "não foi possível abrir o workspace em {}: {e}",
+                dir.display()
+            ),
+        };
+        let data = if data.requests.is_empty() && data.folders.is_empty() {
+            seed_examples(&store, data)
+        } else {
+            data
+        };
+
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar"));
+        let env_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec![SharedString::from(NO_ENV)]),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+
         let mut this = Self {
+            store,
+            name: data.workspace.name.clone(),
+            expanded: data.folders.iter().map(|f| f.id).collect(),
+            folders: data.folders,
             requests: Vec::new(),
-            selected: 0,
+            selected: None,
+            environments: data.environments,
+            active_env: data.local.active_environment,
+            env_select,
             filter,
+            dirty: HashSet::new(),
+            save_task: None,
+            error: None,
             _subs: Vec::new(),
         };
         let filter_sub = cx.observe(&this.filter, |_, _, cx| cx.notify());
-        this._subs.push(filter_sub);
-        for req in sample_requests() {
-            this.add_request(&req, window, cx);
+        let env_sub = cx.subscribe_in(
+            &this.env_select,
+            window,
+            |this, state, _: &SelectEvent<_>, _, cx| {
+                let ix = state
+                    .read(cx)
+                    .selected_index(cx)
+                    .map(|i| i.row)
+                    .unwrap_or(0);
+                this.active_env = this
+                    .sub_environments()
+                    .get(ix.wrapping_sub(1))
+                    .map(|e| e.id);
+                let state = LocalState {
+                    active_environment: this.active_env,
+                };
+                if let Err(e) = this.store.save_local_state(&state) {
+                    this.error = Some(e.to_string());
+                }
+                cx.notify();
+            },
+        );
+        // Ao fechar o app, grava o que ainda estiver esperando a pausa de digitação.
+        let quit_sub = cx.on_app_quit(|this, cx| {
+            this.flush(cx);
+            async {}
+        });
+        this._subs.extend([filter_sub, env_sub, quit_sub]);
+        for req in &data.requests {
+            this.add_view(req, window, cx);
         }
+        this.selected = data.requests.first().map(|r| Item::Request(r.id));
+        this.refresh_env_select(window, cx);
         this
     }
 
-    fn add_request(&mut self, req: &Request, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| RequestView::new(req, window, cx));
-        self._subs
-            .push(cx.subscribe(&view, |_, _, _: &RequestChanged, cx| cx.notify()));
-        self.requests.push(view);
+    fn sub_environments(&self) -> Vec<&Environment> {
+        self.environments.iter().filter(|e| !e.is_base).collect()
     }
 
-    fn new_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let req = Request {
-            id: ulid::Ulid::new(),
-            parent: None,
-            order: String::new(),
-            name: format!("Nova request {}", self.requests.len() + 1),
-            method: Method::Get,
-            url: String::new(),
-            path_params: vec![],
-            query: vec![],
-            headers: vec![],
-            body: Body::None,
-            auth: Auth::None,
-        };
-        self.add_request(&req, window, cx);
-        self.selected = self.requests.len() - 1;
+    fn refresh_env_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut names = vec![SharedString::from(NO_ENV)];
+        names.extend(
+            self.sub_environments()
+                .iter()
+                .map(|e| SharedString::from(e.name.clone())),
+        );
+        let active_ix = self
+            .sub_environments()
+            .iter()
+            .position(|e| Some(e.id) == self.active_env)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if active_ix == 0 {
+            self.active_env = None;
+        }
+        self.env_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(names), window, cx);
+            state.set_selected_index(Some(IndexPath::new(active_ix)), window, cx);
+        });
+    }
+
+    fn add_view(
+        &mut self,
+        req: &Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<RequestView> {
+        let view = cx.new(|cx| RequestView::new(req, window, cx));
+        let id = req.id;
+        self._subs
+            .push(cx.subscribe(&view, move |this, _, _: &RequestChanged, cx| {
+                this.mark_dirty(id, cx);
+                cx.notify();
+            }));
+        self._subs.push(cx.subscribe_in(
+            &view,
+            window,
+            |this, view, _: &SendRequested, window, cx| {
+                let parent = view.read(cx).parent;
+                let scope = scope_for(parent, &this.folders, &this.environments, this.active_env);
+                let auth = inherited_auth(parent, &this.folders);
+                view.update(cx, |v, cx| v.send_with(scope, auth, window, cx));
+            },
+        ));
+        self.requests.push(view.clone());
+        view
+    }
+
+    fn view(&self, id: Id, cx: &App) -> Option<Entity<RequestView>> {
+        self.requests.iter().find(|v| v.read(cx).id == id).cloned()
+    }
+
+    /// Salva as requests alteradas depois de uma pausa curta na digitação.
+    fn mark_dirty(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.dirty.insert(id);
+        if self.save_task.is_none() {
+            self.save_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let _ = this.update(cx, |this, cx| this.flush(cx));
+            }));
+        }
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_task = None;
+        for id in std::mem::take(&mut self.dirty) {
+            if let Some(view) = self.view(id, cx) {
+                let req = view.read(cx).to_request(cx);
+                if let Err(e) = self.store.save_request(&req) {
+                    self.error = Some(e.to_string());
+                }
+            }
+        }
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let filter = self.filter.read(cx).value().to_lowercase();
+    fn report<T>(&mut self, result: caffeine_store::Result<T>) {
+        if let Err(e) = result {
+            self.error = Some(e.to_string());
+        }
+    }
+
+    /// Pasta onde itens novos entram: a pasta selecionada ou a pasta da request selecionada.
+    fn target_folder(&self, cx: &App) -> Option<Id> {
+        match self.selected {
+            Some(Item::Folder(id)) => Some(id),
+            Some(Item::Request(id)) => self.view(id, cx).and_then(|v| v.read(cx).parent),
+            None => None,
+        }
+    }
+
+    fn new_request(&mut self, parent: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        let req = blank_request(parent, "Nova request");
+        self.report(self.store.save_request(&req));
+        self.add_view(&req, window, cx);
+        if let Some(p) = parent {
+            self.expanded.insert(p);
+        }
+        self.selected = Some(Item::Request(req.id));
+        cx.notify();
+    }
+
+    fn new_folder(&mut self, parent: Option<Id>, cx: &mut Context<Self>) {
+        let folder = Folder {
+            id: Id::new(),
+            parent,
+            order: Id::new().to_string(),
+            name: "Nova pasta".into(),
+            headers: vec![],
+            auth: Auth::Inherit,
+            variables: vec![],
+        };
+        self.report(self.store.save_folder(&folder));
+        if let Some(p) = parent {
+            self.expanded.insert(p);
+        }
+        self.expanded.insert(folder.id);
+        self.selected = Some(Item::Folder(folder.id));
+        self.folders.push(folder);
+        cx.notify();
+    }
+
+    fn duplicate_request(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.view(id, cx) else {
+            return;
+        };
+        let mut req = view.read(cx).to_request(cx);
+        req.id = Id::new();
+        req.order = Id::new().to_string();
+        req.name = format!("{} (cópia)", req.name);
+        self.report(self.store.save_request(&req));
+        self.add_view(&req, window, cx);
+        self.selected = Some(Item::Request(req.id));
+        cx.notify();
+    }
+
+    fn delete(&mut self, item: Item, cx: &mut Context<Self>) {
+        match item {
+            Item::Request(id) => {
+                self.requests.retain(|v| v.read(cx).id != id);
+                self.dirty.remove(&id);
+                self.report(self.store.delete_request(id));
+            }
+            Item::Folder(id) => {
+                let doomed = descendant_folders(id, &self.folders);
+                let requests: Vec<Id> = self
+                    .requests
+                    .iter()
+                    .map(|v| v.read(cx))
+                    .filter(|v| v.parent.is_some_and(|p| doomed.contains(&p)))
+                    .map(|v| v.id)
+                    .collect();
+                for rid in requests {
+                    self.delete(Item::Request(rid), cx);
+                }
+                for fid in &doomed {
+                    self.report(self.store.delete_folder(*fid));
+                }
+                self.folders.retain(|f| !doomed.contains(&f.id));
+            }
+        }
+        if self.selected == Some(item) || !self.item_exists(self.selected, cx) {
+            self.selected = self.requests.first().map(|v| Item::Request(v.read(cx).id));
+        }
+        cx.notify();
+    }
+
+    fn item_exists(&self, item: Option<Item>, cx: &App) -> bool {
+        match item {
+            Some(Item::Folder(id)) => self.folders.iter().any(|f| f.id == id),
+            Some(Item::Request(id)) => self.view(id, cx).is_some(),
+            None => true,
+        }
+    }
+
+    fn item_name(&self, item: Item, cx: &App) -> String {
+        match item {
+            Item::Folder(id) => self
+                .folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.name.clone()),
+            Item::Request(id) => self.view(id, cx).map(|v| v.read(cx).name().to_string()),
+        }
+        .unwrap_or_default()
+    }
+
+    fn rename(&mut self, item: Item, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match item {
+            Item::Folder(id) => {
+                if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+                    f.name = name;
+                    let f = f.clone();
+                    self.report(self.store.save_folder(&f));
+                }
+            }
+            Item::Request(id) => {
+                if let Some(view) = self.view(id, cx) {
+                    view.update(cx, |v, cx| v.set_name(name, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_rename_dialog(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.item_name(item, cx);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        // Enter no campo também salva.
+        let enter = cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let name = input.read(cx).value().to_string();
+                    this.rename(item, name, cx);
+                    window.close_dialog(cx);
+                }
+            },
+        );
+        self._subs.push(enter);
+        let ws = cx.entity().downgrade();
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            let (ws, input) = (ws.clone(), input.clone());
+            dialog
+                .title("Renomear")
+                .w(px(420.))
+                .child(Input::new(&input))
+                .child(div().h_flex().justify_end().gap_2().pt_3().child(
+                    Button::new("rename-ok").primary().label("Salvar").on_click(
+                        move |_, window, cx| {
+                            let name = input.read(cx).value().to_string();
+                            let _ = ws.update(cx, |this, cx| this.rename(item, name, cx));
+                            window.close_dialog(cx);
+                        },
+                    ),
+                ))
+        });
+    }
+
+    fn open_delete_dialog(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.item_name(item, cx);
+        let what = match item {
+            Item::Folder(_) => format!("Excluir a pasta \"{name}\" e tudo o que está dentro dela?"),
+            Item::Request(_) => format!("Excluir a request \"{name}\"?"),
+        };
+        let ws = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let ws = ws.clone();
+            dialog
+                .title("Excluir")
+                .w(px(420.))
+                .child(what.clone())
+                .child(div().h_flex().justify_end().gap_2().pt_3().child(
+                    Button::new("delete-ok").danger().label("Excluir").on_click(
+                        move |_, window, cx| {
+                            let _ = ws.update(cx, |this, cx| this.delete(item, cx));
+                            window.close_dialog(cx);
+                        },
+                    ),
+                ))
+        });
+    }
+
+    fn open_environments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = cx.new(|cx| EnvEditor::new(&self.environments, window, cx));
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, _: &EnvironmentsChanged, window, cx| {
+                let updated = editor.read(cx).environments(cx);
+                let mut results = Vec::new();
+                for old in &this.environments {
+                    if !updated.iter().any(|e| e.id == old.id) {
+                        results.push(this.store.delete_environment(old.id));
+                    }
+                }
+                for env in &updated {
+                    if this.environments.iter().find(|e| e.id == env.id) != Some(env) {
+                        results.push(this.store.save_environment(env));
+                    }
+                }
+                for r in results {
+                    this.report(r);
+                }
+                this.environments = updated;
+                this.refresh_env_select(window, cx);
+                cx.notify();
+            },
+        );
+        self._subs.push(sub);
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Ambientes").w(px(760.)).child(editor.clone())
+        });
+    }
+
+    fn item_menu(
+        &self,
+        item: Item,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(
+        gpui_kit::component::menu::PopupMenu,
+        &mut Window,
+        &mut Context<gpui_kit::component::menu::PopupMenu>,
+    ) -> gpui_kit::component::menu::PopupMenu
+    + 'static {
+        let ws = cx.entity().downgrade();
+        move |menu, _, _| {
+            let action = |label: &'static str, f: fn(&mut Workspace, Item, &mut Window, &mut Context<Workspace>)| {
+                let ws = ws.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| f(this, item, window, cx));
+                })
+            };
+            let mut menu = menu;
+            if let Item::Folder(_) = item {
+                menu = menu
+                    .item(action("Nova request aqui", |this, item, w, cx| {
+                        if let Item::Folder(id) = item {
+                            this.new_request(Some(id), w, cx)
+                        }
+                    }))
+                    .item(action("Nova pasta aqui", |this, item, _, cx| {
+                        if let Item::Folder(id) = item {
+                            this.new_folder(Some(id), cx)
+                        }
+                    }))
+                    .separator();
+            }
+            menu = menu.item(action("Renomear", |this, item, w, cx| {
+                this.open_rename_dialog(item, w, cx)
+            }));
+            if let Item::Request(_) = item {
+                menu = menu.item(action("Duplicar", |this, item, w, cx| {
+                    if let Item::Request(id) = item {
+                        this.duplicate_request(id, w, cx)
+                    }
+                }));
+            }
+            menu.separator().item(
+                action("Excluir", |this, item, w, cx| {
+                    this.open_delete_dialog(item, w, cx)
+                })
+                .danger(),
+            )
+        }
+    }
+
+    fn request_row(
+        &self,
+        view: &Entity<RequestView>,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let v = view.read(cx);
+        let (id, name, method) = (v.id, v.name(), v.method(cx));
+        let selected = self.selected == Some(Item::Request(id));
         let t = cx.theme();
-        let (sidebar_bg, border, fg, muted, active_bg, hover_bg) = (
-            t.sidebar,
-            t.sidebar_border,
+        let (fg, active_bg, hover_bg) = (t.sidebar_foreground, t.sidebar_accent, t.list_hover);
+        let menu = self.item_menu(Item::Request(id), cx);
+        div()
+            .id(SharedString::from(format!("req-{id}")))
+            .h_flex()
+            .h(px(30.))
+            .pl(px(12. + depth as f32 * 14.))
+            .pr_3()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .text_sm()
+            .when(selected, |d| {
+                d.bg(active_bg).border_l_2().border_color(theme::brand())
+            })
+            .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::method_color(method))
+                    .child(method.as_str()),
+            )
+            .child(div().flex_1().truncate().text_color(fg).child(name))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = Some(Item::Request(id));
+                cx.notify();
+            }))
+            .context_menu(menu)
+            .into_any_element()
+    }
+
+    fn folder_row(&self, folder: &Folder, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let id = folder.id;
+        let open = self.expanded.contains(&id);
+        let selected = self.selected == Some(Item::Folder(id));
+        let t = cx.theme();
+        let (fg, muted, active_bg, hover_bg) = (
             t.sidebar_foreground,
             t.muted_foreground,
             t.sidebar_accent,
             t.list_hover,
         );
-        let items = self.requests.iter().enumerate().filter_map(|(ix, view)| {
-            let v = view.read(cx);
-            let name = v.name();
-            if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                return None;
-            }
-            let method = v.method(cx);
-            let selected = ix == self.selected;
-            Some(
+        let menu = self.item_menu(Item::Folder(id), cx);
+        div()
+            .id(SharedString::from(format!("folder-{id}")))
+            .h_flex()
+            .h(px(30.))
+            .pl(px(12. + depth as f32 * 14.))
+            .pr_3()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .text_sm()
+            .when(selected, |d| d.bg(active_bg))
+            .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
+            .child(div().w(px(12.)).text_xs().text_color(muted).child(if open {
+                "▾"
+            } else {
+                "▸"
+            }))
+            .child(
                 div()
-                    .id(("req", ix))
-                    .h_flex()
-                    .h(px(32.))
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(selected, |d| {
-                        d.bg(active_bg).border_l_2().border_color(theme::brand())
-                    })
-                    .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
-                    .child(
-                        div()
-                            .w(px(52.))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::method_color(method))
-                            .child(method.as_str()),
-                    )
-                    .child(div().flex_1().truncate().text_color(fg).child(name))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = ix;
-                        cx.notify();
-                    })),
+                    .flex_1()
+                    .truncate()
+                    .text_color(fg)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(folder.name.clone()),
             )
-        });
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded.remove(&id) {
+                    this.expanded.insert(id);
+                }
+                this.selected = Some(Item::Folder(id));
+                cx.notify();
+            }))
+            .context_menu(menu)
+            .into_any_element()
+    }
+
+    fn tree_rows(
+        &self,
+        parent: Option<Id>,
+        depth: usize,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut folders: Vec<Folder> = self
+            .folders
+            .iter()
+            .filter(|f| f.parent == parent)
+            .cloned()
+            .collect();
+        folders.sort_by(|a, b| a.order.cmp(&b.order));
+        for folder in &folders {
+            out.push(self.folder_row(folder, depth, cx));
+            if self.expanded.contains(&folder.id) && depth < 32 {
+                self.tree_rows(Some(folder.id), depth + 1, out, cx);
+            }
+        }
+        let mut views: Vec<Entity<RequestView>> = self
+            .requests
+            .iter()
+            .filter(|v| v.read(cx).parent == parent)
+            .cloned()
+            .collect();
+        views.sort_by(|a, b| a.read(cx).order.cmp(&b.read(cx).order));
+        for view in &views {
+            out.push(self.request_row(view, depth, cx));
+        }
+    }
+
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = window;
+        let filter = self.filter.read(cx).value().to_lowercase();
+        let mut rows = Vec::new();
+        if filter.is_empty() {
+            self.tree_rows(None, 0, &mut rows, cx);
+        } else {
+            let matching: Vec<Entity<RequestView>> = self
+                .requests
+                .iter()
+                .filter(|v| v.read(cx).name().to_lowercase().contains(&filter))
+                .cloned()
+                .collect();
+            for view in &matching {
+                rows.push(self.request_row(view, 0, cx));
+            }
+        }
+        let t = cx.theme();
+        let (sidebar_bg, border, muted) = (t.sidebar, t.sidebar_border, t.muted_foreground);
+        let ws = cx.entity().downgrade();
 
         div()
             .v_flex()
@@ -121,6 +658,7 @@ impl Workspace {
                 div()
                     .h_flex()
                     .h(px(48.))
+                    .flex_shrink_0()
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -133,47 +671,116 @@ impl Workspace {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::NORMAL)
-                            .child("Meu workspace"),
+                            .truncate()
+                            .child(self.name.clone()),
                     ),
             )
             .child(
                 div()
                     .h_flex()
                     .h(px(40.))
-                    .px_3()
+                    .flex_shrink_0()
+                    .pl_1()
+                    .pr_2()
+                    .gap_1()
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Sem ambiente"),
+                    .child(
+                        div().flex_1().h(px(32.)).child(
+                            Select::new(&self.env_select)
+                                .appearance(false)
+                                .w_full()
+                                .h(px(32.)),
+                        ),
+                    )
+                    .child(
+                        Button::new("manage-envs")
+                            .ghost()
+                            .small()
+                            .label("Editar")
+                            .text_color(muted)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_environments(window, cx)
+                            })),
+                    ),
             )
             .child(
                 div()
                     .h_flex()
                     .p_2()
                     .gap_2()
+                    .flex_shrink_0()
                     .child(div().flex_1().child(Input::new(&self.filter).small()))
-                    .child(
-                        Button::new("new-request").small().label("+").on_click(
-                            cx.listener(|this, _, window, cx| this.new_request(window, cx)),
-                        ),
-                    ),
+                    .child(Button::new("new-item").small().label("+").dropdown_menu(
+                        move |menu, _, _| {
+                            let (a, b) = (ws.clone(), ws.clone());
+                            menu.item(PopupMenuItem::new("Nova request").on_click(
+                                move |_, window, cx| {
+                                    let _ = a.update(cx, |this, cx| {
+                                        let parent = this.target_folder(cx);
+                                        this.new_request(parent, window, cx)
+                                    });
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Nova pasta").on_click(move |_, _, cx| {
+                                    let _ = b.update(cx, |this, cx| {
+                                        let parent = this.target_folder(cx);
+                                        this.new_folder(parent, cx)
+                                    });
+                                }),
+                            )
+                        },
+                    )),
             )
             .child(
                 div()
-                    .id("request-list")
+                    .id("tree")
                     .flex_1()
                     .overflow_y_scroll()
                     .v_flex()
-                    .children(items),
+                    .pb_4()
+                    .children(rows),
             )
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .id("store-error")
+                        .p_2()
+                        .text_xs()
+                        .text_color(theme::error())
+                        .cursor_pointer()
+                        .child(err)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.error = None;
+                            cx.notify();
+                        })),
+                )
+            })
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.requests.get(self.selected).cloned();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = match self.selected {
+            Some(Item::Request(id)) => self.view(id, cx),
+            _ => None,
+        };
+        let muted = cx.theme().muted_foreground;
+        let main = match current {
+            Some(view) => view.into_any_element(),
+            None => div()
+                .size_full()
+                .v_flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(muted)
+                .child(div().text_lg().text_color(theme::brand()).child("☕"))
+                .child("Selecione uma request ou crie uma nova com o +")
+                .into_any_element(),
+        };
         div()
             .size_full()
             .bg(cx.theme().background)
@@ -184,9 +791,93 @@ impl Render for Workspace {
                         resizable_panel()
                             .size(px(260.))
                             .size_range(px(180.)..px(420.))
-                            .child(self.render_sidebar(cx)),
+                            .child(self.render_sidebar(window, cx)),
                     )
-                    .child(resizable_panel().children(current)),
+                    .child(resizable_panel().child(main)),
             )
     }
+}
+
+fn blank_request(parent: Option<Id>, name: &str) -> Request {
+    blank_request_ordered(parent, name, Id::new().to_string())
+}
+
+fn blank_request_ordered(parent: Option<Id>, name: &str, order: String) -> Request {
+    Request {
+        id: Id::new(),
+        parent,
+        order,
+        name: name.into(),
+        method: Method::Get,
+        url: String::new(),
+        path_params: vec![],
+        query: vec![],
+        headers: vec![],
+        body: Body::None,
+        auth: Auth::Inherit,
+    }
+}
+
+/// Primeira execução: uma pasta de exemplos e dois ambientes usando `{{ base_url }}`.
+fn seed_examples(store: &Store, mut data: WorkspaceData) -> WorkspaceData {
+    let var = |k: &str, v: &str| Variable {
+        key: k.into(),
+        value: v.into(),
+        secret: false,
+        enabled: true,
+    };
+    if let Some(base) = data.environments.iter_mut().find(|e| e.is_base) {
+        base.variables = vec![var("base_url", "https://jsonplaceholder.typicode.com")];
+        let _ = store.save_environment(base);
+    }
+    let local = Environment {
+        id: Id::new(),
+        name: "Local".into(),
+        is_base: false,
+        color: None,
+        variables: vec![var("base_url", "http://localhost:9000")],
+    };
+    let _ = store.save_environment(&local);
+    data.environments.push(local);
+
+    let folder = Folder {
+        id: Id::new(),
+        parent: None,
+        order: Id::new().to_string(),
+        name: "Exemplos".into(),
+        headers: vec![],
+        auth: Auth::Inherit,
+        variables: vec![],
+    };
+    let _ = store.save_folder(&folder);
+
+    // Gerador monotônico: as três requests nascem no mesmo milissegundo.
+    let mut order = ulid::Generator::new();
+    let mut next = || order.generate().map(|u| u.to_string()).unwrap_or_default();
+    let mut get = blank_request_ordered(Some(folder.id), "Buscar todo", next());
+    get.url = "{{ base_url }}/todos/:id".into();
+    get.path_params = vec![KeyValue {
+        key: "id".into(),
+        value: "1".into(),
+        enabled: true,
+    }];
+    let mut post = blank_request_ordered(Some(folder.id), "Criar post", next());
+    post.method = Method::Post;
+    post.url = "{{ base_url }}/posts".into();
+    post.headers = vec![KeyValue {
+        key: "Accept".into(),
+        value: "application/json".into(),
+        enabled: true,
+    }];
+    post.body = Body::Json {
+        text: "{\n  \"title\": \"Olá do Caffeine\",\n  \"userId\": 1\n}".into(),
+    };
+    let mut users = blank_request_ordered(Some(folder.id), "Listar usuários", next());
+    users.url = "{{ base_url }}/users".into();
+    for r in [&get, &post, &users] {
+        let _ = store.save_request(r);
+    }
+    data.folders.push(folder);
+    data.requests = vec![get, post, users];
+    data
 }

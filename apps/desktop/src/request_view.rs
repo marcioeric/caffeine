@@ -10,7 +10,7 @@ use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::kv_editor::KvEditor;
+use crate::kv_editor::{KvChanged, KvEditor};
 use crate::runtime;
 use crate::theme;
 
@@ -30,11 +30,17 @@ enum ResponseState {
     Failed(String),
 }
 
-/// Avisa a barra lateral que nome ou método mudaram.
+/// Algo na request mudou: a barra lateral redesenha e o workspace salva.
 pub struct RequestChanged;
+
+/// O usuário pediu para enviar; o workspace responde com [`RequestView::send_with`],
+/// passando as variáveis e a autenticação herdadas.
+pub struct SendRequested;
 
 pub struct RequestView {
     pub id: ulid::Ulid,
+    pub parent: Option<ulid::Ulid>,
+    pub order: String,
     name: SharedString,
     method: Entity<SelectState<SearchableVec<&'static str>>>,
     url: Entity<InputState>,
@@ -52,6 +58,7 @@ pub struct RequestView {
 }
 
 impl EventEmitter<RequestChanged> for RequestView {}
+impl EventEmitter<SendRequested> for RequestView {}
 
 impl RequestView {
     pub fn new(req: &Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -114,15 +121,22 @@ impl RequestView {
                     InputEvent::PressEnter { .. } => this.send(window, cx),
                     InputEvent::Change => {
                         this.sync_path_params(&[], window, cx);
+                        cx.emit(RequestChanged);
                         cx.notify();
                     }
                     _ => {}
                 },
             ),
+            cx.subscribe_in(&body, window, Self::on_input_changed),
+            cx.subscribe_in(&bearer, window, Self::on_input_changed),
+            cx.subscribe(&query, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
+            cx.subscribe(&headers, |_, _, _: &KvChanged, cx| cx.emit(RequestChanged)),
         ];
 
         let mut this = Self {
             id: req.id,
+            parent: req.parent,
+            order: req.order.clone(),
             name: req.name.clone().into(),
             method,
             url,
@@ -159,11 +173,13 @@ impl RequestView {
                         .find(|kv| kv.key == name)
                         .map(|kv| kv.value.clone())
                         .unwrap_or_default();
-                    let input = cx.new(|cx| {
+                    let input: Entity<InputState> = cx.new(|cx| {
                         InputState::new(window, cx)
                             .placeholder("valor")
                             .default_value(value)
                     });
+                    self._subs
+                        .push(cx.subscribe_in(&input, window, Self::on_input_changed));
                     (name, input)
                 }
             };
@@ -183,14 +199,32 @@ impl RequestView {
             .unwrap_or(Method::Get)
     }
 
+    fn on_input_changed<E>(
+        &mut self,
+        _: &Entity<E>,
+        ev: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(ev, InputEvent::Change) {
+            cx.emit(RequestChanged);
+        }
+    }
+
+    pub fn set_name(&mut self, name: String, cx: &mut Context<Self>) {
+        self.name = name.into();
+        cx.emit(RequestChanged);
+        cx.notify();
+    }
+
     /// Lê a tela e monta a request do modelo.
-    fn to_request(&self, cx: &App) -> Request {
+    pub fn to_request(&self, cx: &App) -> Request {
         let body_text = self.body.read(cx).value().to_string();
         let token = self.bearer.read(cx).value().to_string();
         Request {
             id: self.id,
-            parent: None,
-            order: String::new(),
+            parent: self.parent,
+            order: self.order.clone(),
             name: self.name.to_string(),
             method: self.method(cx),
             url: self.url.read(cx).value().to_string(),
@@ -210,21 +244,33 @@ impl RequestView {
             } else {
                 Body::Json { text: body_text }
             },
+            // Sem token próprio, a request herda a autenticação da pasta.
             auth: if token.trim().is_empty() {
-                Auth::None
+                Auth::Inherit
             } else {
                 Auth::Bearer { token }
             },
         }
     }
 
-    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.response, ResponseState::Loading) {
+            cx.emit(SendRequested);
+        }
+    }
+
+    pub fn send_with(
+        &mut self,
+        scope: Scope,
+        inherited_auth: Auth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(self.response, ResponseState::Loading) {
             return;
         }
         let req = self.to_request(cx);
-        // Ambientes chegam no M2; por enquanto o escopo de variáveis é vazio.
-        let resolved = match caffeine_core::resolve(&req, &Scope::new(), &Auth::None) {
+        let resolved = match caffeine_core::resolve(&req, &scope, &inherited_auth) {
             Ok(r) => r,
             Err(e) => {
                 self.response = ResponseState::Failed(e.to_string());
@@ -566,59 +612,4 @@ impl Render for RequestView {
             .child(resizable_panel().child(self.render_request_tabs(cx)))
             .child(resizable_panel().child(self.render_response(cx)))
     }
-}
-
-/// Requests de exemplo para a primeira execução.
-pub fn sample_requests() -> Vec<Request> {
-    let mk = |name: &str, method: Method, url: &str, body: Body, headers: Vec<KeyValue>| Request {
-        id: ulid::Ulid::new(),
-        parent: None,
-        order: String::new(),
-        name: name.into(),
-        method,
-        url: url.into(),
-        path_params: vec![],
-        query: vec![],
-        headers,
-        body,
-        auth: Auth::None,
-    };
-    vec![
-        Request {
-            path_params: vec![KeyValue {
-                key: "id".into(),
-                value: "1".into(),
-                enabled: true,
-            }],
-            ..mk(
-                "Buscar todo",
-                Method::Get,
-                "https://jsonplaceholder.typicode.com/todos/:id",
-                Body::None,
-                vec![],
-            )
-        },
-        mk(
-            "Criar post",
-            Method::Post,
-            "https://jsonplaceholder.typicode.com/posts",
-            Body::Json {
-                text:
-                    "{\n  \"title\": \"Olá do Caffeine\",\n  \"body\": \"☕\",\n  \"userId\": 1\n}"
-                        .into(),
-            },
-            vec![KeyValue {
-                key: "Accept".into(),
-                value: "application/json".into(),
-                enabled: true,
-            }],
-        ),
-        mk(
-            "Listar usuários",
-            Method::Get,
-            "https://jsonplaceholder.typicode.com/users",
-            Body::None,
-            vec![],
-        ),
-    ]
 }

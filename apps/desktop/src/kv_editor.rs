@@ -13,12 +13,17 @@ struct Row {
     enabled: bool,
 }
 
+/// Emitido a cada mudança (texto, liga/desliga, exclusão).
+pub struct KvChanged;
+
 pub struct KvEditor {
     rows: Vec<Row>,
     key_placeholder: SharedString,
     value_placeholder: SharedString,
     _subs: Vec<Subscription>,
 }
+
+impl EventEmitter<KvChanged> for KvEditor {}
 
 impl KvEditor {
     pub fn new(
@@ -69,6 +74,7 @@ impl KvEditor {
                 |this, _, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         this.ensure_trailing_empty(window, cx);
+                        cx.emit(KvChanged);
                         cx.notify();
                     }
                 },
@@ -134,6 +140,7 @@ impl Render for KvEditor {
                                 if let Some(r) = this.rows.get_mut(ix) {
                                     r.enabled = *checked;
                                 }
+                                cx.emit(KvChanged);
                                 cx.notify();
                             })),
                     )
@@ -151,6 +158,7 @@ impl Render for KvEditor {
                                     this.rows.remove(ix);
                                 }
                                 this.ensure_trailing_empty(window, cx);
+                                cx.emit(KvChanged);
                                 cx.notify();
                             })),
                     )

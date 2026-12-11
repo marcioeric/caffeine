@@ -1,11 +1,19 @@
 [package]
 name = "caffeine-store"
-description = "Ainda vazio: chega num marco futuro"
+description = "Persistência local do Caffeine: workspace em arquivos YAML"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+caffeine-core.workspace = true
+serde.workspace = true
+serde_yaml_ng = "0.10"
+thiserror.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -939,6 +939,8 @@ version = "0.1.0"
 dependencies = [
  "caffeine-core",
  "caffeine-http",
+ "caffeine-store",
+ "dirs 6.0.0",
  "gpui-kit",
  "tokio",
  "ulid",
@@ -980,6 +982,14 @@ dependencies = [
 [[package]]
 name = "caffeine-store"
 version = "0.1.0"
+dependencies = [
+ "caffeine-core",
+ "serde",
+ "serde_yaml_ng",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ulid",
+]
 
 [[package]]
 name = "caffeine-sync"
@@ -6537,6 +6547,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml_ng"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7570,6 +7593,12 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

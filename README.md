@@ -2,7 +2,7 @@
 
 Cliente HTTP desktop nativo, escrito em Rust, no estilo do Insomnia: local-first, com sincronização entre dispositivos por um servidor próprio.
 
-> Status: M1. Já envia requests HTTP (método, URL, query, headers, body JSON, bearer) e mostra status, tempo, tamanho, corpo formatado e headers. Ainda sem salvar em disco (M2).
+> Status: M2. Envia requests HTTP, organiza em pastas, tem ambientes com variáveis (`{{ nome }}`) e parâmetros de path (`:id`), e salva tudo sozinho em disco.
 
 ## Estrutura
 
@@ -10,12 +10,16 @@ Cliente HTTP desktop nativo, escrito em Rust, no estilo do Insomnia: local-first
 | --- | --- |
 | `crates/caffeine-core` | Modelo de dados (workspaces, pastas, requests, ambientes) e resolução de `{{ variáveis }}` |
 | `crates/caffeine-http` | Execução das requests (M1) |
-| `crates/caffeine-store` | Persistência local: YAML por request + SQLite + cofre do sistema (M2) |
+| `crates/caffeine-store` | Workspace em disco: um YAML por request, pasta e ambiente; segredos em `.local/` |
 | `crates/caffeine-import` | Importação de Insomnia v4/v5, Postman v2.1 e cURL (M3) |
 | `crates/caffeine-protocol` | Mensagens de sincronização, compartilhadas entre app e servidor (M4) |
 | `crates/caffeine-sync` | Cliente de sincronização (M4) |
 | `apps/desktop` | App desktop nativo com [GPUI](https://github.com/zed-industries/zed) + [gpui-kit](https://github.com/longbridge/gpui-kit) |
 | `apps/server` | `caffeine-server`: contas e sincronização (axum + Postgres) |
+
+## Onde ficam os dados
+
+O workspace padrão fica na pasta de dados do sistema (`~/.local/share/Caffeine/workspaces/default` no Linux, `~/Library/Application Support/Caffeine/...` no macOS, `%APPDATA%\Caffeine\...` no Windows). Para usar outra pasta: `CAFFEINE_WORKSPACE=/caminho cargo run -p caffeine-desktop`.
 
 ## Rodando
 
