@@ -2,12 +2,12 @@
 
 use caffeine_core::{Auth, Body, KeyValue, Method, Request, Scope};
 use caffeine_http::{Client, HttpError, Response, Settings, human_duration, human_size};
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt};
+use gpui_kit::component::{ActiveTheme, IndexPath, StyledExt};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::kv_editor::KvEditor;
@@ -211,29 +211,71 @@ impl RequestView {
         .detach();
     }
 
+    /// Barra única: método, URL e Enviar numa faixa contínua, sem caixas separadas.
     fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let color = theme::method_color(self.method(cx));
         let loading = matches!(self.response, ResponseState::Loading);
+        let t = cx.theme();
+        let (border, divider, bar_bg, hover_bg) =
+            (t.border, t.input, t.secondary, t.secondary_hover);
         div()
             .h_flex()
             .h(px(48.))
-            .px_2()
-            .gap_2()
+            .flex_shrink_0()
             .items_center()
+            .bg(bar_bg)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(border)
             .child(
                 div()
+                    .h(px(48.))
                     .w(px(112.))
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .px_1()
+                    .border_r_1()
+                    .border_color(divider)
                     .text_color(color)
-                    .child(Select::new(&self.method).id("method").small()),
+                    .font_weight(FontWeight::BOLD)
+                    .hover(|s| s.bg(hover_bg))
+                    .child(
+                        // O Select ocupa toda a altura do pai; uma caixa de 32 px o centraliza.
+                        div().w_full().h(px(32.)).child(
+                            Select::new(&self.method)
+                                .id("method")
+                                .appearance(false)
+                                .menu_width(px(140.))
+                                .w_full()
+                                .h(px(32.)),
+                        ),
+                    ),
             )
-            .child(div().flex_1().child(Input::new(&self.url)))
             .child(
-                Button::new("send")
-                    .primary()
-                    .label(if loading { "Enviando…" } else { "Enviar" })
-                    .loading(loading)
+                div()
+                    .flex_1()
+                    .h_full()
+                    .h_flex()
+                    .items_center()
+                    .px_1()
+                    .child(Input::new(&self.url).appearance(false)),
+            )
+            .child(
+                div()
+                    .id("send")
+                    .h_full()
+                    .w(px(104.))
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme::brand())
+                    .text_color(black())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(!loading, |d| d.hover(|s| s.opacity(0.85)))
+                    .when(loading, |d| d.opacity(0.6))
+                    .child(if loading { "Enviando…" } else { "Enviar" })
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             )
     }
@@ -301,6 +343,8 @@ impl RequestView {
         let header = div()
             .h_flex()
             .h(px(48.))
+            .flex_shrink_0()
+            .bg(cx.theme().secondary)
             .px_3()
             .gap_3()
             .items_center()
