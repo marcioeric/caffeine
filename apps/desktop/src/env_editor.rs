@@ -130,14 +130,7 @@ impl EnvEditor {
     }
 }
 
-/// Cor do marcador de cada ambiente na lista.
-fn env_color(ix: usize, is_base: bool) -> Hsla {
-    if is_base {
-        return crate::theme::brand();
-    }
-    const PALETTE: [u32; 6] = [0x6cb6ff, 0x57d9a3, 0xc792ea, 0xf5a623, 0xff6b6b, 0x4dd0e1];
-    gpui_kit::rgb(PALETTE[(ix + PALETTE.len() - 1) % PALETTE.len()]).into()
-}
+use crate::theme::env_color;
 
 impl Render for EnvEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -283,7 +276,7 @@ impl Render for EnvEditor {
                                 .pb_1()
                                 .border_b_1()
                                 .border_color(border)
-                                .child(div().w(px(16.)))
+                                .child(div().w(px(28.)))
                                 .child(div().flex_1().child(caps("VARIÁVEL")))
                                 .child(div().flex_1().child(caps("VALOR")))
                                 .child(div().w(px(52.))),

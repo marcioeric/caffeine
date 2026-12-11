@@ -70,3 +70,13 @@ pub fn method_short(m: caffeine_core::Method) -> &'static str {
         other => other.as_str(),
     }
 }
+
+/// Cor do marcador de cada ambiente: o Base usa a cor da marca, os outros uma paleta.
+/// `ix` conta a partir do Base (0), como na lista de ambientes.
+pub fn env_color(ix: usize, is_base: bool) -> Hsla {
+    if is_base {
+        return brand();
+    }
+    const PALETTE: [u32; 6] = [0x6cb6ff, 0x57d9a3, 0xc792ea, 0xf5a623, 0xff6b6b, 0x4dd0e1];
+    rgb(PALETTE[(ix + PALETTE.len() - 1) % PALETTE.len()])
+}

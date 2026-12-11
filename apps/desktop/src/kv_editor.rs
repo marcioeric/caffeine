@@ -5,7 +5,7 @@ use caffeine_core::KeyValue;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, StyledExt};
+use gpui_kit::component::{ActiveTheme, IconName, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -192,77 +192,109 @@ impl KvEditor {
 impl Render for KvEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let last = self.rows.len().saturating_sub(1);
-        let muted = cx.theme().muted_foreground;
+        let t = cx.theme();
+        let (muted, border, hover) = (t.muted_foreground, t.border, t.list_hover);
+        let secrets = self.secrets;
+        // Tabela plana: linhas finas, campos sem caixa, ações só onde fazem sentido.
         div()
             .v_flex()
-            .gap_1()
-            .p_2()
+            .px_2()
+            .py_1()
             .children(self.rows.iter().enumerate().map(|(ix, row)| {
-                let is_placeholder_row = ix == last;
+                let placeholder = ix == last;
+                let secret = row.secret;
+                let enabled = row.enabled || placeholder;
+                let cell = |input: &Entity<InputState>| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(Input::new(input).small().appearance(false))
+                };
                 div()
                     .id(("kv-row", ix))
+                    .group("kv-row")
                     .h_flex()
-                    .gap_2()
+                    .h(px(34.))
                     .items_center()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border.opacity(0.6))
+                    .rounded_sm()
+                    .hover(|s| s.bg(hover.opacity(0.5)))
+                    .when(!enabled, |d| d.opacity(0.45))
                     .child(
-                        Checkbox::new(("kv-on", ix))
-                            .checked(row.enabled)
-                            .disabled(is_placeholder_row)
-                            .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                                if let Some(r) = this.rows.get_mut(ix) {
-                                    r.enabled = *checked;
-                                }
-                                cx.emit(KvChanged);
-                                cx.notify();
-                            })),
+                        div()
+                            .w(px(24.))
+                            .flex()
+                            .justify_center()
+                            .when(!placeholder, |d| {
+                                d.child(
+                                    Checkbox::new(("kv-on", ix)).checked(row.enabled).on_change(
+                                        cx.listener(move |this, checked: &bool, _, cx| {
+                                            if let Some(r) = this.rows.get_mut(ix) {
+                                                r.enabled = *checked;
+                                            }
+                                            cx.emit(KvChanged);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
                     )
-                    .child(div().flex_1().child(Input::new(&row.key).small()))
-                    .child(div().flex_1().child(Input::new(&row.value).small()))
-                    .when(self.secrets, |d| {
-                        let secret = row.secret;
+                    .child(cell(&row.key))
+                    .child(div().w(px(1.)).h(px(18.)).bg(border))
+                    .child(cell(&row.value))
+                    .when(secrets, |d| {
+                        d.child(div().w(px(26.)).when(!placeholder, |d| {
+                            d.child(
+                                Button::new(("kv-secret", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if secret {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .text_color(if secret { theme::brand() } else { muted })
+                                    .tooltip(if secret {
+                                        "Secreta: fica no cofre do sistema e não sincroniza"
+                                    } else {
+                                        "Marcar como secreta"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(r) = this.rows.get_mut(ix) {
+                                            r.secret = !r.secret;
+                                            let on = r.secret;
+                                            r.value
+                                                .update(cx, |s, cx| s.set_masked(on, window, cx));
+                                        }
+                                        cx.emit(KvChanged);
+                                        cx.notify();
+                                    })),
+                            )
+                        }))
+                    })
+                    .child(div().w(px(26.)).when(!placeholder, |d| {
                         d.child(
-                            Button::new(("kv-secret", ix))
+                            Button::new(("kv-del", ix))
                                 .ghost()
                                 .xsmall()
-                                .icon(if secret {
-                                    IconName::EyeOff
-                                } else {
-                                    IconName::Eye
-                                })
-                                .text_color(if secret { theme::brand() } else { muted })
-                                .tooltip(if secret {
-                                    "Secreta: fica no cofre do sistema e não sincroniza"
-                                } else {
-                                    "Marcar como secreta"
-                                })
-                                .disabled(is_placeholder_row)
+                                .icon(IconName::Close)
+                                .text_color(muted)
+                                .tooltip("Remover")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(r) = this.rows.get_mut(ix) {
-                                        r.secret = !r.secret;
-                                        let on = r.secret;
-                                        r.value.update(cx, |s, cx| s.set_masked(on, window, cx));
+                                    if ix < this.rows.len() {
+                                        this.rows.remove(ix);
                                     }
+                                    this.ensure_trailing_empty(window, cx);
                                     cx.emit(KvChanged);
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(
-                        Button::new(("kv-del", ix))
-                            .ghost()
-                            .xsmall()
-                            .label("✕")
-                            .text_color(muted)
-                            .disabled(is_placeholder_row)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if ix < this.rows.len() {
-                                    this.rows.remove(ix);
-                                }
-                                this.ensure_trailing_empty(window, cx);
-                                cx.emit(KvChanged);
-                                cx.notify();
-                            })),
-                    )
+                    }))
             }))
     }
 }

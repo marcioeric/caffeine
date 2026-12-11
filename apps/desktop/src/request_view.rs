@@ -568,9 +568,10 @@ impl RequestView {
                 TabBar::new("request-tabs")
                     .selected_index(self.request_tab)
                     .children([
-                        Tab::new().label(match body_label {
-                            Some(l) => format!("Body · {l}"),
-                            None => "Body".to_string(),
+                        Tab::new().label(if body_label.is_some() {
+                            "Body ●"
+                        } else {
+                            "Body"
                         }),
                         Tab::new().label(count("Params", q + self.path_params.len())),
                         Tab::new().label(count("Headers", h)),

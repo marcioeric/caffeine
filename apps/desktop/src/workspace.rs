@@ -16,7 +16,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, StyledExt, WindowExt};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, IndexPath, Sizable, StyledExt, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -910,19 +910,19 @@ impl Workspace {
             .h_flex()
             .h(px(30.))
             .flex_shrink_0()
-            .pl(px(12. + depth as f32 * 14.))
+            .pl(px(10. + depth as f32 * 18.))
             .pr_3()
             .gap_2()
             .items_center()
             .cursor_pointer()
             .text_sm()
-            .when(selected, |d| {
-                d.bg(active_bg).border_l_2().border_color(theme::brand())
-            })
+            .border_l_2()
+            .border_color(transparent_black())
+            .when(selected, |d| d.bg(active_bg).border_color(theme::brand()))
             .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
             .child(
                 div()
-                    .w(px(48.))
+                    .w(px(44.))
                     .flex_shrink_0()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
@@ -967,19 +967,34 @@ impl Workspace {
             .h_flex()
             .h(px(30.))
             .flex_shrink_0()
-            .pl(px(12. + depth as f32 * 14.))
+            .pl(px(10. + depth as f32 * 18.))
             .pr_3()
             .gap_2()
             .items_center()
             .cursor_pointer()
             .text_sm()
-            .when(selected, |d| d.bg(active_bg))
+            .border_l_2()
+            .border_color(transparent_black())
+            .when(selected, |d| d.bg(active_bg).border_color(theme::brand()))
             .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
-            .child(div().w(px(12.)).text_xs().text_color(muted).child(if open {
-                "▾"
-            } else {
-                "▸"
-            }))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(muted),
+            )
+            .child(
+                Icon::new(if open {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                })
+                .small()
+                .text_color(theme::brand().opacity(if selected { 1.0 } else { 0.75 })),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1068,6 +1083,10 @@ impl Workspace {
         let t = cx.theme();
         let (sidebar_bg, border, muted) = (t.sidebar, t.sidebar_border, t.muted_foreground);
         let ws = cx.entity().downgrade();
+        // Posição do ambiente ativo na lista completa (Base = 0), para a cor do marcador.
+        let active_env_ix = self
+            .active_env
+            .and_then(|id| self.environments.iter().position(|e| e.id == id));
 
         div()
             .v_flex()
@@ -1107,6 +1126,16 @@ impl Workspace {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
+                    .child(
+                        div()
+                            .ml_2()
+                            .size(px(8.))
+                            .rounded_full()
+                            .when_some(active_env_ix, |d, ix| d.bg(theme::env_color(ix, false)))
+                            .when(active_env_ix.is_none(), |d| {
+                                d.border_1().border_color(muted)
+                            }),
+                    )
                     .child(
                         div().flex_1().h(px(32.)).child(
                             Select::new(&self.env_select)
