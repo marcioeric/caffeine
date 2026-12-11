@@ -8,7 +8,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::kv_editor::{KvChanged, KvEditor};
+use crate::kv_editor::{KvChanged, KvEditor, KvItem};
 
 /// A lista de ambientes mudou (nome, variáveis, novo ou excluído).
 pub struct EnvironmentsChanged;
@@ -22,16 +22,24 @@ struct EnvRow {
 pub struct EnvEditor {
     rows: Vec<EnvRow>,
     selected: usize,
+    /// Onde ficam os valores secretos, para o rodapé.
+    secret_note: SharedString,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<EnvironmentsChanged> for EnvEditor {}
 
 impl EnvEditor {
-    pub fn new(envs: &[Environment], window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        envs: &[Environment],
+        secret_note: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             rows: Vec::new(),
             selected: 0,
+            secret_note: secret_note.into(),
             _subs: Vec::new(),
         };
         for env in envs {
@@ -41,16 +49,19 @@ impl EnvEditor {
     }
 
     fn push(&mut self, env: Environment, window: &mut Window, cx: &mut Context<Self>) {
-        let items: Vec<KeyValue> = env
+        let items: Vec<KvItem> = env
             .variables
             .iter()
-            .map(|v| KeyValue {
-                key: v.key.clone(),
-                value: v.value.clone(),
-                enabled: v.enabled,
+            .map(|v| KvItem {
+                kv: KeyValue {
+                    key: v.key.clone(),
+                    value: v.value.clone(),
+                    enabled: v.enabled,
+                },
+                secret: v.secret,
             })
             .collect();
-        let vars = cx.new(|cx| KvEditor::new(&items, "variável", "valor", window, cx));
+        let vars = cx.new(|cx| KvEditor::with_secrets(&items, "variável", "valor", window, cx));
         let label = env.name.clone();
         let name = cx.new(|cx| InputState::new(window, cx).default_value(label));
         self._subs
@@ -81,17 +92,13 @@ impl EnvEditor {
                 env.variables = row
                     .vars
                     .read(cx)
-                    .items(cx)
+                    .items_with_secrets(cx)
                     .into_iter()
-                    .map(|kv| Variable {
-                        secret: row
-                            .env
-                            .variables
-                            .iter()
-                            .any(|v| v.key == kv.key && v.secret),
-                        key: kv.key,
-                        value: kv.value,
-                        enabled: kv.enabled,
+                    .map(|it| Variable {
+                        secret: it.secret,
+                        key: it.kv.key,
+                        value: it.kv.value,
+                        enabled: it.kv.enabled,
                     })
                     .collect();
                 env
@@ -279,9 +286,26 @@ impl Render for EnvEditor {
                                 .child(div().w(px(16.)))
                                 .child(div().flex_1().child(caps("VARIÁVEL")))
                                 .child(div().flex_1().child(caps("VALOR")))
-                                .child(div().w(px(24.))),
+                                .child(div().w(px(52.))),
                         )
                         .child(div().px_2().pt_1().child(row.vars.clone()))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .px_4()
+                                .py_3()
+                                .items_center()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(
+                                    gpui_kit::component::Icon::new(gpui_kit::component::IconName::EyeOff)
+                                        .xsmall()
+                                        .text_color(muted),
+                                )
+                                .child(self.secret_note.clone()),
+                        )
                     }),
             )
     }

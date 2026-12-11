@@ -1,7 +1,7 @@
 //! Monta o contexto de envio de uma request a partir da árvore e dos ambientes:
 //! quais variáveis valem e qual autenticação é herdada.
 
-use crate::model::{Auth, Environment, Folder, Id};
+use crate::model::{Auth, Environment, Folder, Id, KeyValue};
 use crate::vars::Scope;
 
 /// Pastas do pai mais próximo até a raiz. Para em ciclos ou pais inexistentes.
@@ -55,6 +55,30 @@ pub fn inherited_auth(parent: Option<Id>, folders: &[Folder]) -> Auth {
         .unwrap_or(Auth::None)
 }
 
+/// Headers que as pastas passam para uma request dentro de `parent`, já
+/// combinados: a pasta mais próxima vence, e os da própria request vencem todos.
+/// Nomes de header não diferenciam maiúsculas.
+pub fn merge_headers(parent: Option<Id>, folders: &[Folder], own: &[KeyValue]) -> Vec<KeyValue> {
+    let active = |kv: &&KeyValue| kv.enabled && !kv.key.trim().is_empty();
+    let mut taken: Vec<String> = own
+        .iter()
+        .filter(active)
+        .map(|kv| kv.key.trim().to_ascii_lowercase())
+        .collect();
+    let mut inherited = Vec::new();
+    for folder in folder_chain(parent, folders) {
+        for kv in folder.headers.iter().filter(active) {
+            let name = kv.key.trim().to_ascii_lowercase();
+            if !taken.contains(&name) {
+                taken.push(name);
+                inherited.push(kv.clone());
+            }
+        }
+    }
+    inherited.extend(own.iter().cloned());
+    inherited
+}
+
 /// IDs de uma pasta e de todas as suas descendentes.
 pub fn descendant_folders(root: Id, folders: &[Folder]) -> Vec<Id> {
     let mut out = vec![root];
@@ -85,6 +109,30 @@ mod tests {
             secret: false,
             enabled: true,
         }
+    }
+
+    fn kv(k: &str, v: &str) -> KeyValue {
+        KeyValue {
+            key: k.into(),
+            value: v.into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn headers_come_from_folders_and_request_wins() {
+        let mut root = folder("raiz", None, vec![], Auth::Inherit);
+        root.headers = vec![kv("X-Time", "raiz"), kv("Accept", "text/plain")];
+        let mut child = folder("filha", Some(root.id), vec![], Auth::Inherit);
+        child.headers = vec![kv("x-time", "filha")];
+        let folders = vec![root, child.clone()];
+        let own = vec![kv("ACCEPT", "application/json")];
+        let merged = merge_headers(Some(child.id), &folders, &own);
+        assert_eq!(
+            merged,
+            vec![kv("x-time", "filha"), kv("ACCEPT", "application/json")]
+        );
+        assert_eq!(merge_headers(None, &folders, &own), own);
     }
 
     fn folder(name: &str, parent: Option<Id>, vars: Vec<Variable>, auth: Auth) -> Folder {

@@ -1,6 +1,7 @@
 //! App desktop nativo do Caffeine, feito com GPUI e gpui-kit.
 
 mod env_editor;
+mod folder_view;
 mod kv_editor;
 mod request_view;
 mod runtime;

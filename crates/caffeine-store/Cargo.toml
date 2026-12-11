@@ -1,6 +1,6 @@
 [package]
 name = "caffeine-store"
-description = "Persistência local do Caffeine: workspace em arquivos YAML"
+description = "Persistência local do Caffeine: workspace em YAML, histórico em SQLite, segredos no cofre"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,17 @@ rust-version.workspace = true
 [dependencies]
 caffeine-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 serde_yaml_ng = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+keyring = { version = "4", optional = true }
 thiserror.workspace = true
 ulid.workspace = true
+
+[features]
+default = []
+# Segredos no Keychain / Credential Manager / Secret Service.
+system-vault = ["dep:keyring"]
 
 [dev-dependencies]
 tempfile = "3"

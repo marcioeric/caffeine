@@ -2,7 +2,10 @@
 
 use caffeine_core::{Auth, Body, KeyValue, Method, Request, Scope};
 use caffeine_http::{Client, HttpError, Response, Settings, human_duration, human_size};
+use caffeine_store::HistorySummary;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -37,6 +40,18 @@ pub struct RequestChanged;
 /// passando as variáveis e a autenticação herdadas.
 pub struct SendRequested;
 
+/// Chegou uma resposta nova; o workspace grava no histórico.
+pub struct ResponseReceived {
+    pub method: String,
+    pub response: Box<Response>,
+}
+
+/// Pedido do menu de histórico.
+pub enum HistoryAction {
+    Open(i64),
+    Clear,
+}
+
 pub struct RequestView {
     pub id: ulid::Ulid,
     pub parent: Option<ulid::Ulid>,
@@ -54,11 +69,17 @@ pub struct RequestView {
     response_tab: usize,
     response: ResponseState,
     response_body: Entity<EditorState>,
+    /// Respostas anteriores desta request, da mais nova para a mais antiga.
+    history: Vec<HistorySummary>,
+    /// Quando a resposta na tela veio do histórico: quando ela foi recebida.
+    from_history: Option<i64>,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<RequestChanged> for RequestView {}
 impl EventEmitter<SendRequested> for RequestView {}
+impl EventEmitter<ResponseReceived> for RequestView {}
+impl EventEmitter<HistoryAction> for RequestView {}
 
 impl RequestView {
     pub fn new(req: &Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -149,6 +170,8 @@ impl RequestView {
             response_tab: 0,
             response: ResponseState::Empty,
             response_body,
+            history: Vec::new(),
+            from_history: None,
             _subs: subs,
         };
         this.sync_path_params(&req.path_params, window, cx);
@@ -263,13 +286,15 @@ impl RequestView {
         &mut self,
         scope: Scope,
         inherited_auth: Auth,
+        folders: &[caffeine_core::Folder],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if matches!(self.response, ResponseState::Loading) {
             return;
         }
-        let req = self.to_request(cx);
+        let mut req = self.to_request(cx);
+        req.headers = caffeine_core::merge_headers(req.parent, folders, &req.headers);
         let resolved = match caffeine_core::resolve(&req, &scope, &inherited_auth) {
             Ok(r) => r,
             Err(e) => {
@@ -280,6 +305,7 @@ impl RequestView {
         };
         self.response = ResponseState::Loading;
         cx.notify();
+        let method = resolved.method.as_str().to_string();
 
         let rx = runtime::spawn(async move {
             let client = Client::new(&Settings::default())?;
@@ -289,23 +315,98 @@ impl RequestView {
             let result: Result<Response, HttpError> = rx
                 .await
                 .unwrap_or_else(|_| Err(HttpError::Other("envio cancelado".into())));
-            let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(res) => {
-                        let text = res.pretty_body();
-                        let lang = if res.is_json() { "json" } else { "text" };
-                        this.response_body.update(cx, |state, cx| {
-                            state.set_highlighter(lang, cx);
-                            state.set_value(text, window, cx);
-                        });
-                        this.response = ResponseState::Done(Box::new(res));
-                    }
-                    Err(e) => this.response = ResponseState::Failed(e.to_string()),
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(res) => {
+                    cx.emit(ResponseReceived {
+                        method: method.clone(),
+                        response: Box::new(res.clone()),
+                    });
+                    this.show_response(res, None, window, cx);
                 }
-                cx.notify();
+                Err(e) => {
+                    this.response = ResponseState::Failed(e.to_string());
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    /// Mostra uma resposta, nova ou do histórico (`sent_at_ms`).
+    pub fn show_response(
+        &mut self,
+        res: Response,
+        sent_at_ms: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = res.pretty_body();
+        let lang = if res.is_json() { "json" } else { "text" };
+        self.response_body.update(cx, |state, cx| {
+            state.set_highlighter(lang, cx);
+            state.set_value(text, window, cx);
+        });
+        self.response = ResponseState::Done(Box::new(res));
+        self.from_history = sent_at_ms;
+        cx.notify();
+    }
+
+    pub fn set_history(&mut self, history: Vec<HistorySummary>, cx: &mut Context<Self>) {
+        self.history = history;
+        if self.history.is_empty() {
+            self.from_history = None;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_response(&mut self, cx: &mut Context<Self>) {
+        self.response = ResponseState::Empty;
+        self.from_history = None;
+        cx.notify();
+    }
+
+    /// Botão "Histórico" com as respostas anteriores. Fica à direita no cabeçalho da resposta.
+    fn history_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.history.is_empty() {
+            return div().into_any_element();
+        }
+        let items = self.history.clone();
+        let current = self.from_history;
+        let view = cx.entity().downgrade();
+        let muted = cx.theme().muted_foreground;
+        Button::new("history")
+            .ghost()
+            .small()
+            .label(format!("Histórico ({})", items.len()))
+            .text_color(muted)
+            .dropdown_menu(move |mut menu, _, _| {
+                let now = now_ms();
+                for (ix, h) in items.iter().enumerate() {
+                    let label = format!(
+                        "{}  {}  ·  {}  ·  {}",
+                        if Some(h.sent_at_ms) == current || (current.is_none() && ix == 0) {
+                            "●"
+                        } else {
+                            "  "
+                        },
+                        h.status,
+                        human_duration(std::time::Duration::from_millis(h.elapsed_ms)),
+                        relative_time(now, h.sent_at_ms),
+                    );
+                    let (view, id) = (view.clone(), h.id);
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |_, cx| cx.emit(HistoryAction::Open(id)));
+                    }));
+                }
+                let view = view.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new("Limpar histórico").danger().on_click(
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |_, cx| cx.emit(HistoryAction::Clear));
+                        },
+                    ))
+            })
+            .into_any_element()
     }
 
     /// Barra única: método, URL e Enviar numa faixa contínua, sem caixas separadas.
@@ -485,11 +586,12 @@ impl RequestView {
             .items_center()
             .border_b_1()
             .border_color(border);
+        let history = self.history_button(cx);
         match &self.response {
             ResponseState::Empty => div()
                 .v_flex()
                 .size_full()
-                .child(header)
+                .child(header.child(div().flex_1()).child(history))
                 .child(
                     div()
                         .flex_1()
@@ -512,16 +614,19 @@ impl RequestView {
                 .v_flex()
                 .size_full()
                 .child(
-                    header.child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::error())
-                            .text_color(white())
-                            .text_sm()
-                            .child("Erro"),
-                    ),
+                    header
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme::error())
+                                .text_color(white())
+                                .text_sm()
+                                .child("Erro"),
+                        )
+                        .child(div().flex_1())
+                        .child(history),
                 )
                 .child(div().p_3().text_color(theme::error()).child(msg.clone()))
                 .into_any_element(),
@@ -578,6 +683,12 @@ impl RequestView {
                         }))
                         .into_any_element()
                 };
+                let when = self.from_history.map(|t| {
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("recebida {}", relative_time(now_ms(), t)))
+                });
                 div()
                     .v_flex()
                     .size_full()
@@ -585,7 +696,10 @@ impl RequestView {
                         header
                             .child(badge)
                             .child(stat(human_duration(res.elapsed)))
-                            .child(stat(human_size(res.body.len()))),
+                            .child(stat(human_size(res.body.len())))
+                            .children(when)
+                            .child(div().flex_1())
+                            .child(history),
                     )
                     .child(
                         TabBar::new("response-tabs")
@@ -611,5 +725,30 @@ impl Render for RequestView {
         h_resizable("request-response")
             .child(resizable_panel().child(self.render_request_tabs(cx)))
             .child(resizable_panel().child(self.render_response(cx)))
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// "agora", "há 5 min", "há 2 h", "há 3 dias".
+pub fn relative_time(now_ms: i64, then_ms: i64) -> String {
+    let secs = (now_ms - then_ms).max(0) / 1000;
+    match secs {
+        0..60 => "agora".into(),
+        60..3600 => format!("há {} min", secs / 60),
+        3600..86_400 => format!("há {} h", secs / 3600),
+        _ => {
+            let days = secs / 86_400;
+            if days == 1 {
+                "há 1 dia".into()
+            } else {
+                format!("há {days} dias")
+            }
+        }
     }
 }

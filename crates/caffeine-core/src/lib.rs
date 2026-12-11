@@ -7,7 +7,7 @@ pub mod model;
 pub mod resolve;
 pub mod vars;
 
-pub use context::{descendant_folders, folder_chain, inherited_auth, scope_for};
+pub use context::{descendant_folders, folder_chain, inherited_auth, merge_headers, scope_for};
 pub use model::*;
 pub use resolve::{ResolvedBody, ResolvedPart, ResolvedRequest, path_param_names, resolve};
 pub use vars::{Scope, VarError, interpolate};

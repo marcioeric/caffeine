@@ -9,7 +9,7 @@ use caffeine_core::{
     Auth, Body, Environment, Folder, Id, KeyValue, Method, Request, Variable, descendant_folders,
     inherited_auth, scope_for,
 };
-use caffeine_store::{LocalState, Store, WorkspaceData};
+use caffeine_store::{LocalState, NewEntry, Store, VaultKind, WorkspaceData};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
@@ -20,7 +20,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::env_editor::{EnvEditor, EnvironmentsChanged};
-use crate::request_view::{RequestChanged, RequestView, SendRequested};
+use crate::folder_view::{FolderChanged, FolderView};
+use crate::request_view::{
+    HistoryAction, RequestChanged, RequestView, ResponseReceived, SendRequested, now_ms,
+};
 use crate::theme;
 
 /// Onde fica o workspace: `CAFFEINE_WORKSPACE` ou a pasta de dados do sistema.
@@ -44,12 +47,62 @@ enum Item {
 
 const NO_ENV: &str = "Sem ambiente";
 
+/// O que está sendo arrastado na árvore.
+#[derive(Clone)]
+struct Dragged {
+    item: Item,
+    label: SharedString,
+    tag: Option<(SharedString, Hsla)>,
+}
+
+/// Onde o item arrastado foi solto.
+#[derive(Clone, Copy)]
+enum DropTarget {
+    /// Dentro da pasta (ou na raiz), no fim.
+    Into(Option<Id>),
+    /// Logo antes desta request, na mesma pasta dela.
+    Before(Id),
+}
+
+/// A "etiqueta" que acompanha o cursor durante o arraste.
+struct DragPreview(Dragged);
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        div()
+            .h_flex()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(t.popover)
+            .border_1()
+            .border_color(theme::brand())
+            .shadow_md()
+            .text_sm()
+            .text_color(t.foreground)
+            .when_some(self.0.tag.clone(), |d, (tag, color)| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color)
+                        .child(tag),
+                )
+            })
+            .child(self.0.label.clone())
+    }
+}
+
 pub struct Workspace {
     store: Store,
     name: String,
     folders: Vec<Folder>,
     expanded: HashSet<Id>,
     requests: Vec<Entity<RequestView>>,
+    /// Tela de configurações da pasta aberta, criada ao selecionar.
+    folder_view: Option<Entity<FolderView>>,
     selected: Option<Item>,
     environments: Vec<Environment>,
     active_env: Option<Id>,
@@ -64,7 +117,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dir = default_workspace_dir();
-        let (store, data) = match Store::open_or_create(&dir, "Meu workspace") {
+        let (store, data) = match Store::open_with(&dir, "Meu workspace", VaultKind::System) {
             Ok((store, data)) => (store, data),
             Err(e) => panic!(
                 "não foi possível abrir o workspace em {}: {e}",
@@ -93,6 +146,7 @@ impl Workspace {
             expanded: data.folders.iter().map(|f| f.id).collect(),
             folders: data.folders,
             requests: Vec::new(),
+            folder_view: None,
             selected: None,
             environments: data.environments,
             active_env: data.local.active_environment,
@@ -186,11 +240,92 @@ impl Workspace {
                 let parent = view.read(cx).parent;
                 let scope = scope_for(parent, &this.folders, &this.environments, this.active_env);
                 let auth = inherited_auth(parent, &this.folders);
-                view.update(cx, |v, cx| v.send_with(scope, auth, window, cx));
+                let folders = this.folders.clone();
+                view.update(cx, |v, cx| v.send_with(scope, auth, &folders, window, cx));
             },
         ));
+        self._subs.push(
+            cx.subscribe(&view, move |this, view, ev: &ResponseReceived, cx| {
+                let r = &ev.response;
+                let entry = NewEntry {
+                    request_id: id,
+                    sent_at_ms: now_ms(),
+                    method: ev.method.clone(),
+                    url: r.url.clone(),
+                    status: r.status,
+                    reason: r.reason.clone(),
+                    http_version: r.http_version.clone(),
+                    elapsed_ms: r.elapsed.as_millis() as u64,
+                    headers: r.headers.clone(),
+                    body: r.body.clone(),
+                };
+                let result = this.store.history().record(&entry);
+                this.report(result.map(|_| ()));
+                this.refresh_history(&view, cx);
+            }),
+        );
+        self._subs.push(cx.subscribe_in(
+            &view,
+            window,
+            move |this, view, ev: &HistoryAction, window, cx| match ev {
+                HistoryAction::Open(hid) => this.open_history(view, *hid, window, cx),
+                HistoryAction::Clear => {
+                    let result = this.store.history().clear(id);
+                    this.report(result);
+                    view.update(cx, |v, cx| v.clear_response(cx));
+                    this.refresh_history(view, cx);
+                }
+            },
+        ));
+        // Ao abrir, a request mostra a última resposta recebida.
+        self.refresh_history(&view, cx);
+        let latest = self
+            .store
+            .history()
+            .list(id)
+            .ok()
+            .and_then(|l| l.first().map(|h| h.id));
+        if let Some(hid) = latest {
+            self.open_history(&view, hid, window, cx);
+        }
         self.requests.push(view.clone());
         view
+    }
+
+    fn refresh_history(&mut self, view: &Entity<RequestView>, cx: &mut Context<Self>) {
+        let id = view.read(cx).id;
+        match self.store.history().list(id) {
+            Ok(list) => view.update(cx, |v, cx| v.set_history(list, cx)),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn open_history(
+        &mut self,
+        view: &Entity<RequestView>,
+        hid: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.store.history().get(hid) {
+            Ok(Some(h)) => {
+                let e = h.entry;
+                let res = caffeine_http::Response {
+                    status: e.status,
+                    reason: e.reason,
+                    http_version: e.http_version,
+                    headers: e.headers,
+                    body: e.body,
+                    elapsed: Duration::from_millis(e.elapsed_ms),
+                    url: e.url,
+                };
+                view.update(cx, |v, cx| {
+                    v.show_response(res, Some(e.sent_at_ms), window, cx)
+                });
+            }
+            Ok(None) => {}
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
 
     fn view(&self, id: Id, cx: &App) -> Option<Entity<RequestView>> {
@@ -289,6 +424,7 @@ impl Workspace {
                 self.requests.retain(|v| v.read(cx).id != id);
                 self.dirty.remove(&id);
                 self.report(self.store.delete_request(id));
+                self.report(self.store.history().clear(id));
             }
             Item::Folder(id) => {
                 let doomed = descendant_folders(id, &self.folders);
@@ -310,6 +446,94 @@ impl Workspace {
         }
         if self.selected == Some(item) || !self.item_exists(self.selected, cx) {
             self.selected = self.requests.first().map(|v| Item::Request(v.read(cx).id));
+        }
+        cx.notify();
+    }
+
+    /// Move uma request ou pasta na árvore e salva o que mudou.
+    fn move_item(&mut self, item: Item, target: DropTarget, cx: &mut Context<Self>) {
+        match (item, target) {
+            (Item::Request(id), DropTarget::Before(other)) if id == other => {}
+            (Item::Request(id), DropTarget::Into(parent)) => {
+                if let Some(view) = self.view(id, cx) {
+                    view.update(cx, |v, _| {
+                        v.parent = parent;
+                        v.order = Id::new().to_string();
+                    });
+                    self.mark_dirty(id, cx);
+                }
+                if let Some(p) = parent {
+                    self.expanded.insert(p);
+                }
+            }
+            (Item::Request(id), DropTarget::Before(other)) => {
+                let Some(parent) = self.view(other, cx).map(|v| v.read(cx).parent) else {
+                    return;
+                };
+                let mut siblings: Vec<Entity<RequestView>> = self
+                    .requests
+                    .iter()
+                    .filter(|v| {
+                        let v = v.read(cx);
+                        v.parent == parent && v.id != id
+                    })
+                    .cloned()
+                    .collect();
+                siblings.sort_by(|a, b| a.read(cx).order.cmp(&b.read(cx).order));
+                let Some(moving) = self.view(id, cx) else {
+                    return;
+                };
+                let at = siblings
+                    .iter()
+                    .position(|v| v.read(cx).id == other)
+                    .unwrap_or(siblings.len());
+                siblings.insert(at, moving);
+                // Renumera a pasta inteira com IDs crescentes: a ordem fica estável e simples.
+                let mut generator = ulid::Generator::new();
+                for view in siblings {
+                    let order = generator
+                        .generate()
+                        .map(|u| u.to_string())
+                        .unwrap_or_default();
+                    let vid = view.update(cx, |v, _| {
+                        v.parent = parent;
+                        v.order = order;
+                        v.id
+                    });
+                    self.mark_dirty(vid, cx);
+                }
+            }
+            (Item::Folder(id), target) => {
+                let parent = match target {
+                    DropTarget::Into(p) => p,
+                    DropTarget::Before(rid) => match self.view(rid, cx) {
+                        Some(v) => v.read(cx).parent,
+                        None => return,
+                    },
+                };
+                // Uma pasta não pode entrar nela mesma nem numa filha.
+                if parent.is_some_and(|p| descendant_folders(id, &self.folders).contains(&p)) {
+                    return;
+                }
+                let Some(f) = self.folders.iter_mut().find(|f| f.id == id) else {
+                    return;
+                };
+                if f.parent == parent {
+                    return;
+                }
+                f.parent = parent;
+                f.order = Id::new().to_string();
+                let f = f.clone();
+                self.report(self.store.save_folder(&f));
+                if let Some(v) = self.folder_view.clone()
+                    && v.read(cx).id() == id
+                {
+                    v.update(cx, |v, cx| v.sync_meta(&f, cx));
+                }
+                if let Some(p) = parent {
+                    self.expanded.insert(p);
+                }
+            }
         }
         cx.notify();
     }
@@ -345,6 +569,11 @@ impl Workspace {
                     f.name = name;
                     let f = f.clone();
                     self.report(self.store.save_folder(&f));
+                    if let Some(v) = self.folder_view.clone()
+                        && v.read(cx).id() == id
+                    {
+                        v.update(cx, |v, cx| v.sync_meta(&f, cx));
+                    }
                 }
             }
             Item::Request(id) => {
@@ -420,7 +649,15 @@ impl Workspace {
     }
 
     fn open_environments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = cx.new(|cx| EnvEditor::new(&self.environments, window, cx));
+        let note = match self.store.vault_fallback() {
+            None => format!(
+                "Variáveis secretas ficam no {} e não sincronizam.",
+                self.store.vault_label()
+            ),
+            Some(_) => "Cofre do sistema indisponível: variáveis secretas ficam só nesta máquina, em .local/."
+                .to_string(),
+        };
+        let editor = cx.new(|cx| EnvEditor::new(&self.environments, note, window, cx));
         let sub = cx.subscribe_in(
             &editor,
             window,
@@ -549,10 +786,22 @@ impl Workspace {
                     .text_color(theme::method_color(method))
                     .child(method.as_str()),
             )
-            .child(div().flex_1().truncate().text_color(fg).child(name))
+            .child(div().flex_1().truncate().text_color(fg).child(name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(Item::Request(id));
                 cx.notify();
+            }))
+            .on_drag(
+                Dragged {
+                    item: Item::Request(id),
+                    label: name,
+                    tag: Some((method.as_str().into(), theme::method_color(method))),
+                },
+                |d, _, _, cx| cx.new(|_| DragPreview(d.clone())),
+            )
+            .drag_over::<Dragged>(|style, _, _, _| style.border_t_2().border_color(theme::brand()))
+            .on_drop(cx.listener(move |this, d: &Dragged, _, cx| {
+                this.move_item(d.item, DropTarget::Before(id), cx)
             }))
             .context_menu(menu)
             .into_any_element()
@@ -601,6 +850,23 @@ impl Workspace {
                 }
                 this.selected = Some(Item::Folder(id));
                 cx.notify();
+            }))
+            .on_drag(
+                Dragged {
+                    item: Item::Folder(id),
+                    label: folder.name.clone().into(),
+                    tag: None,
+                },
+                |d, _, _, cx| cx.new(|_| DragPreview(d.clone())),
+            )
+            .drag_over::<Dragged>(move |style, _, _, _| {
+                style
+                    .bg(theme::brand().opacity(0.18))
+                    .border_l_2()
+                    .border_color(theme::brand())
+            })
+            .on_drop(cx.listener(move |this, d: &Dragged, _, cx| {
+                this.move_item(d.item, DropTarget::Into(Some(id)), cx)
             }))
             .context_menu(menu)
             .into_any_element()
@@ -751,8 +1017,20 @@ impl Workspace {
                     .flex_1()
                     .overflow_y_scroll()
                     .v_flex()
-                    .pb_4()
-                    .children(rows),
+                    .children(rows)
+                    // Área livre abaixo da árvore: soltar aqui leva para a raiz.
+                    .child(
+                        div()
+                            .id("tree-root-drop")
+                            .flex_1()
+                            .min_h(px(48.))
+                            .drag_over::<Dragged>(|style, _, _, _| {
+                                style.bg(theme::brand().opacity(0.10))
+                            })
+                            .on_drop(cx.listener(|this, d: &Dragged, _, cx| {
+                                this.move_item(d.item, DropTarget::Into(None), cx)
+                            })),
+                    ),
             )
             .when_some(self.error.clone(), |d, err| {
                 d.child(
@@ -772,15 +1050,47 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Tela da pasta selecionada; recriada quando a seleção muda de pasta.
+    fn folder_view_for(
+        &mut self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FolderView>> {
+        if let Some(v) = &self.folder_view
+            && v.read(cx).id() == id
+        {
+            return Some(v.clone());
+        }
+        let folder = self.folders.iter().find(|f| f.id == id)?.clone();
+        let view = cx.new(|cx| FolderView::new(&folder, window, cx));
+        self._subs
+            .push(cx.subscribe(&view, |this, view, _: &FolderChanged, cx| {
+                let updated = view.read(cx).to_folder(cx);
+                if let Some(f) = this.folders.iter_mut().find(|f| f.id == updated.id) {
+                    *f = updated.clone();
+                }
+                this.report(this.store.save_folder(&updated));
+                cx.notify();
+            }));
+        self.folder_view = Some(view.clone());
+        Some(view)
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = match self.selected {
-            Some(Item::Request(id)) => self.view(id, cx),
-            _ => None,
+        let main = match self.selected {
+            Some(Item::Request(id)) => self.view(id, cx).map(|v| v.into_any_element()),
+            Some(Item::Folder(id)) => self
+                .folder_view_for(id, window, cx)
+                .map(|v| v.into_any_element()),
+            None => None,
         };
         let muted = cx.theme().muted_foreground;
-        let main = match current {
-            Some(view) => view.into_any_element(),
+        let main = match main {
+            Some(el) => el,
             None => div()
                 .size_full()
                 .v_flex()

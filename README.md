@@ -2,7 +2,7 @@
 
 Cliente HTTP desktop nativo, escrito em Rust, no estilo do Insomnia: local-first, com sincronização entre dispositivos por um servidor próprio.
 
-> Status: M2. Envia requests HTTP, organiza em pastas, tem ambientes com variáveis (`{{ nome }}`) e parâmetros de path (`:id`), e salva tudo sozinho em disco.
+> Status: M2 concluído. Envia requests HTTP, organiza em pastas (com variáveis, headers e auth herdados, e arrastar e soltar), tem ambientes com variáveis (`{{ nome }}`) e segredos no cofre do sistema, parâmetros de path (`:id`), histórico de respostas, e salva tudo sozinho em disco.
 
 ## Estrutura
 
@@ -20,6 +20,10 @@ Cliente HTTP desktop nativo, escrito em Rust, no estilo do Insomnia: local-first
 ## Onde ficam os dados
 
 O workspace padrão fica na pasta de dados do sistema (`~/.local/share/Caffeine/workspaces/default` no Linux, `~/Library/Application Support/Caffeine/...` no macOS, `%APPDATA%\Caffeine\...` no Windows). Para usar outra pasta: `CAFFEINE_WORKSPACE=/caminho cargo run -p caffeine-desktop`.
+
+- Requests, pastas e ambientes: um YAML por item (é isso que vai sincronizar).
+- `.local/` só desta máquina: ambiente ativo, `history.sqlite` (últimas 50 respostas de cada request).
+- Variáveis secretas: no cofre do sistema (Keychain, Credential Manager ou Secret Service). Se o cofre não estiver disponível, ficam em `.local/secrets.yaml` e migram sozinhas quando ele aparecer.
 
 ## Rodando
 
